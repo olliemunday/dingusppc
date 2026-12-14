@@ -34,6 +34,7 @@ public:
     virtual ~MetaChunk();
     virtual uint64_t read(void* buf, uint64_t offset, uint64_t length) const = 0;
     virtual uint64_t write(const void* buf, uint64_t offset, uint64_t length) = 0;
+    virtual bool ready(uint64_t, uint64_t) const { return true; }   // see ImgFile::ready
     void set_chunk(uint64_t src_offset, uint64_t begin, uint64_t size);
     void set_chunk_begin(uint64_t begin);
     void set_chunk_size(uint64_t size);
@@ -49,6 +50,7 @@ public:
     virtual ~FileMetaChunk();
     virtual uint64_t read(void* buf, uint64_t offset, uint64_t length) const override;
     virtual uint64_t write(const void* buf, uint64_t offset, uint64_t length) override;
+    virtual bool ready(uint64_t offset, uint64_t length) const override { return image.ready(offset, length); }
     ImgFile image;
     bool is_opened = false;
     uint64_t image_size = 0;
@@ -75,6 +77,7 @@ public:
 
     uint64_t read(void* buf, uint64_t offset, uint64_t length) const;
     uint64_t write(const void* buf, uint64_t offset, uint64_t length);
+    bool ready(uint64_t offset, uint64_t length) const;   // see ImgFile::ready
 private:
     std::vector<std::unique_ptr<MetaChunk>> chunks;
     void add_partitions_from_image(std::unique_ptr<FileMetaChunk> file);

@@ -1586,6 +1586,19 @@ void DppcDebugger::enter_debugger() {
             cmd = "";
             if (mem_ctrl_instance)
                 mem_ctrl_instance->dump_regions();
+        } else if (cmd == "dumpram") {
+            // dumpram FILE -- write the RAM region at physical 0 to FILE
+            cmd = "";
+            std::istream::sentry se(ss);
+            getline(ss, expr_str);
+            AddressMapEntry* e = mem_ctrl_instance ? mem_ctrl_instance->find_range(0) : nullptr;
+            if (e && e->mem_ptr) {
+                std::ofstream f(expr_str, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(e->mem_ptr), (std::streamsize)e->end - e->start + 1);
+                cout << "wrote " << (e->end - e->start + 1) << " bytes to " << expr_str << endl;
+            } else {
+                cout << "no RAM region at 0" << endl;
+            }
         } else if (cmd == "translations") {
             cmd = "";
             mmu_dump_translations(false);

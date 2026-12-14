@@ -22,6 +22,9 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 // The main runfile - main.cpp
 // This is where the magic begins
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include <core/hostevents.h>
 #include <core/timermanager.h>
 #include <cpu/ppc/ppcdisasm.h>
@@ -145,6 +148,77 @@ public:
 
 const WorkingDirectoryValidator WorkingDirectory;
 
+#include <unordered_map>
+#ifdef DPPC_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
+struct PcProfEnt { uint64_t count = 0; int64_t opcode = -1; };
+static std::unordered_map<uint64_t, PcProfEnt>& pcprof_hist() {
+    static std::unordered_map<uint64_t, PcProfEnt> h;
+    return h;
+}
+static void pcprof_sample() {
+    uint64_t key = ((uint64_t)((ppc_state.msr >> 14) & 1) << 32) | ppc_state.pc;
+    PcProfEnt& e = pcprof_hist()[key];
+    if (!e.count) {
+        // capture the instruction word now: the code may be gone by dump time
+        try {
+            e.opcode = (uint32_t)mem_read_dbg(ppc_state.pc, 4);
+        } catch (...) {
+            e.opcode = -1;
+        }
+    }
+    e.count++;
+}
+static void pcprof_dump() {
+    const char* path = getenv("DPPC_PCPROF");
+    if (!path)
+        return;
+    FILE* f = fopen(path, "w");
+    if (!f)
+        return;
+    std::vector<std::pair<uint64_t, uint64_t>> by_count; // (count, key)
+    uint64_t total = 0;
+    for (auto& [k, e] : pcprof_hist()) {
+        fprintf(f, "%llu %08x %u\n", (unsigned long long)e.count, (uint32_t)k, (unsigned)(k >> 32));
+        by_count.emplace_back(e.count, k);
+        total += e.count;
+    }
+    std::sort(by_count.rbegin(), by_count.rend());
+    // Disassemble the hottest regions (256-byte windows) from the
+    // instruction words captured at sample time.
+    std::vector<uint64_t> regions;
+    for (auto& [cnt, k] : by_count) {
+        uint64_t r = k & ~0xFFULL;
+        if (std::find(regions.begin(), regions.end(), r) == regions.end())
+            regions.push_back(r);
+        if (regions.size() >= 12)
+            break;
+    }
+    for (uint64_t r : regions) {
+        uint64_t sum = 0;
+        for (uint64_t a = r; a < r + 0x100; a += 4) {
+            auto it = pcprof_hist().find(a);
+            if (it != pcprof_hist().end())
+                sum += it->second.count;
+        }
+        fprintf(f, "# region %08x pr=%u  %.2f%%\n", (uint32_t)r, (unsigned)(r >> 32),
+                total ? 100.0 * sum / total : 0.0);
+        for (uint64_t a = r; a < r + 0x100; a += 4) {
+            auto it = pcprof_hist().find(a);
+            if (it == pcprof_hist().end() || it->second.opcode < 0)
+                continue;
+            PPCDisasmContext ctx = {};
+            ctx.instr_addr = (uint32_t)a;
+            ctx.instr_code = (uint32_t)it->second.opcode;
+            fprintf(f, "#   %08x %8llu  %08x  %s\n", (uint32_t)a,
+                    (unsigned long long)it->second.count, ctx.instr_code,
+                    disassemble_single(&ctx).c_str());
+        }
+    }
+    fclose(f);
+}
+
 void run_machine(
     uint32_t execution_mode,
     bool deterministic_interactive,
@@ -152,6 +226,16 @@ void run_machine(
 );
 
 int main(int argc, char** argv) {
+    // --env NAME=VALUE: set an environment variable before anything reads it
+    // (used for DPPC_* knobs in the browser build, which has no real env).
+    for (int i = 1; i + 1 < argc; i++) {
+        if (std::string(argv[i]) == "--env") {
+            std::string kv = argv[i + 1];
+            size_t eq = kv.find('=');
+            if (eq != std::string::npos)
+                setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
+        }
+    }
 
 #ifdef CHECK_THREAD
     main_thread_id = pthread_self();
@@ -168,6 +252,7 @@ int main(int argc, char** argv) {
     bool debugger_enter = false;
     bool deterministic_interactive = false;
     bool start_realtime = false;
+    bool start_paced = false;
     bool start_idle_cpu_save = false;
     string deterministic_mode = "strict";
     string start_date;
@@ -198,6 +283,11 @@ int main(int argc, char** argv) {
         ->check(CLI::ExistingFile)->capture_default_str();
     emu->add_flag("--realtime", start_realtime,
         "Advance guest timers using the host clock");
+    emu->add_flag("--paced", start_paced,
+        "Instruction-timed guest whose idle (nap) time passes in host time: "
+        "busy work such as booting runs as fast as the host allows, an idle "
+        "guest runs at wall-clock pace with low host CPU")
+        ->excludes("--realtime");
     emu->add_flag("--idle-cpu-save", start_idle_cpu_save,
         "Sleep an idle guest in realtime mode to save host CPU");
     emu->add_option("--cpu-timing", cpu_timing_mode,
@@ -234,6 +324,11 @@ int main(int argc, char** argv) {
     emu->add_option("--log-verbosity", log_verbosity,
         "Adjust file logging verbosity (default is 0 a.k.a. INFO)")
         ->check(CLI::Number);
+    bool              log_to_stderr = false;
+    emu->add_flag("--log-to-stderr", log_to_stderr,
+        "Send WARNING+ logging to stderr (compat with Infinite Mac)");
+    std::vector<std::string> env_assignments;
+    emu->add_option("--env", env_assignments, "Set an environment variable (NAME=VALUE)");
     emu->add_flag("--log-no-uptime", log_no_uptime,
         "Disable the uptime preamble of logged messages");
     emu->add_flag("--log-thread", log_thread,
@@ -289,6 +384,8 @@ int main(int argc, char** argv) {
 
     loguru::g_preamble_thread  = log_thread;
     loguru::g_preamble_uptime  = !log_no_uptime;
+    if (log_to_stderr && loguru::g_stderr_verbosity < loguru::Verbosity_WARNING)
+        loguru::g_stderr_verbosity = loguru::Verbosity_WARNING;
     if (log_to_file)
         loguru::add_file("dingusppc.log", loguru::Append, log_verbosity);
 
@@ -393,6 +490,8 @@ int main(int argc, char** argv) {
     cout << "CPU timing: " << cpu_timing_mode << endl;
     if (start_realtime)
         cout << "Guest timers use the host clock." << endl;
+    if (start_paced)
+        cout << "Paced: guest idle time passes in host time." << endl;
     if (is_deterministic) {
         cout << "Using deterministic execution mode; disk, NVRAM, and PRAM changes will not be saved." << endl;
         if (deterministic_interactive) {
@@ -401,14 +500,6 @@ int main(int argc, char** argv) {
             cout << "Mouse and keyboard input will be ignored." << endl;
         }
     }
-
-    if (!init()) {
-        LOG_F(ERROR, "Cannot initialize");
-        return 1;
-    }
-
-    // initialize global profiler object
-    gProfilerObj.reset(new Profiler());
 
     // graceful handling of fatal errors
     loguru::set_fatal_handler([](const loguru::Message& message) {
@@ -426,6 +517,16 @@ int main(int argc, char** argv) {
         delete gMachineObj.release();
     });
 
+    // Platform init runs after the generic fatal handler is installed so a
+    // platform-specific handler (e.g. the browser build's) can replace it.
+    if (!init()) {
+        LOG_F(ERROR, "Cannot initialize");
+        return 1;
+    }
+
+    // initialize global profiler object
+    gProfilerObj.reset(new Profiler());
+
     // redirect SIGINT to our own handler
     signal(SIGINT, sigint_handler);
 
@@ -436,6 +537,9 @@ int main(int argc, char** argv) {
 
     if (start_realtime) {
         toggle_g_realtime();
+    }
+    if (start_paced && !is_deterministic) {
+        g_paced.store(true);
     }
     if (start_idle_cpu_save) {
         set_g_idle_cpu_save(true);
@@ -510,6 +614,51 @@ void run_machine(
             ctx.simplified = false;
             auto op_name = disassemble_single(&ctx);
             LOG_F(INFO, "TS=%016llu PC=0x%08x executing %s", get_virt_time_ns(), ppc_state.pc, op_name.c_str());
+        });
+    }
+
+    // Benchmark hook: DPPC_BENCH_SECS=N reports host wall time every 10 s of
+    // guest time and exits after N s of guest time. Meaningful without
+    // --realtime, where guest time is driven by executed instructions.
+    static TimerInfo bench_timer;
+    static std::chrono::steady_clock::time_point bench_start;
+    static uint64_t bench_limit_s;
+    if (const char* bench = getenv("DPPC_BENCH_SECS")) {
+        bench_limit_s = strtoull(bench, nullptr, 10);
+        bench_start = std::chrono::steady_clock::now();
+        TimerManager::get_instance()->add_cyclic_timer(bench_timer, MSECS_TO_NSECS(10000ULL), [](uint64_t, uint64_t) {
+            double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - bench_start).count();
+            uint64_t guest_s = get_virt_time_ns() / 1000000000ULL;
+            extern uint64_t g_sleep_skipped_ns;
+            double io = 0;   // host time spent fetching disk chunks (browser build)
+#ifdef __EMSCRIPTEN__
+            io = EM_ASM_DOUBLE({ return (globalThis.__dppcChunkMs || 0) / 1000; });
+#endif
+            extern uint64_t g_rt_idle_ns;   // realtime mode: host time the guest spent napping
+            const double idle = g_realtime ? g_rt_idle_ns / 1e9 : 0;   // not realtime: naps cost no host time
+            fprintf(stderr, "BENCH guest=%llus wall=%.2fs napped=%.1fs io=%.2fs idle=%.2fs cpu=%.2fs\n", (unsigned long long)guest_s, wall,
+                    (g_sleep_skipped_ns >> 4) / 1e9, io, idle, wall - io - idle); // VIRT_TIME_FRAC_BITS
+            { extern void jit_stats_dump(); jit_stats_dump(); }
+            if (guest_s >= bench_limit_s) {
+                pcprof_dump();
+                { extern void blk_stats_dump(); blk_stats_dump(); }
+#ifdef DPPC_PGO_GEN
+                // PGO training builds: flush the profile, _exit skips atexit
+                __llvm_profile_write_file();
+#endif
+                fflush(stderr);
+                _exit(0);
+            }
+        });
+    }
+
+    // Guest PC sampling profiler: DPPC_PCPROF=<file> samples the guest PC
+    // every 50 us of guest time and writes "count pc msr_pr" lines (one per
+    // distinct PC) to <file> when the BENCH limit is reached.
+    static TimerInfo pcprof_timer;
+    if (getenv("DPPC_PCPROF")) {
+        TimerManager::get_instance()->add_cyclic_timer(pcprof_timer, 50000, [](uint64_t, uint64_t) {
+            pcprof_sample();
         });
     }
 

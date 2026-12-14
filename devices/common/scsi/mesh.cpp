@@ -258,6 +258,16 @@ void MeshController::perform_command(const uint8_t cmd) {
         this->int_stat |= INT_CMD_DONE;
         break;
     case SeqCmd::ResetMesh:
+        // Abort whatever the sequencer was doing and get off the bus. Without
+        // this a reset issued mid-arbitration (the driver's Arbitrate timeout
+        // is only tens of microseconds) left the pending sequencer timer
+        // running and the bus stuck in ARBITRATION, so every following
+        // Arbitrate waited for BUS FREE forever: the AppleMesh bus scan then
+        // livelocked in reset/arbitrate retries and the boot stalled.
+        if (this->seq_timer.active)
+            TimerManager::get_instance()->cancel_timer(this->seq_timer);
+        if (this->bus_obj)
+            this->bus_obj->disconnect(this->src_id);
         this->reset(false);
         this->int_stat |= INT_CMD_DONE;
         update_irq();

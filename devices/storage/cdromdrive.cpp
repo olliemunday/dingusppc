@@ -32,6 +32,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 CdromDrive::CdromDrive() : BlockStorageDevice(31, CDR_STD_DATA_SIZE, 0xfffffffe) {
     EventManager::get_instance()->add_cdrom_handler(
         this, &CdromDrive::insert_image_event_handler);
+    EventManager::get_instance()->add_cdrom_tray_handler(
+        this, &CdromDrive::tray_event_handler);
 
     this->is_writeable = false;
 }
@@ -54,6 +56,52 @@ void CdromDrive::insert_image_event_handler(CdromImageEvent& event) {
     }
 }
 
+std::function<void(bool)> CdromDrive::tray_listener;
+
+void CdromDrive::tray_event_handler(CdromTrayEvent& event) {
+    if (event.handled)
+        return;
+    event.handled = true;   // the first drive is the one with the button
+
+    if (event.action == CdromTrayAction::CLOSE)
+        this->close_tray();
+    else
+        this->press_eject_button();
+}
+
+void CdromDrive::open_tray() {
+    if (this->tray_open)
+        return;
+    if (this->medium_present())
+        this->eject_image();
+    this->tray_open = true;
+    LOG_F(INFO, "CD-ROM: tray opened");
+    if (tray_listener)
+        tray_listener(true);
+}
+
+void CdromDrive::close_tray() {
+    if (!this->tray_open)
+        return;
+    this->tray_open = false;
+    LOG_F(INFO, "CD-ROM: tray closed");
+    if (tray_listener)
+        tray_listener(false);
+}
+
+void CdromDrive::press_eject_button() {
+    if (this->tray_open) {
+        this->close_tray();
+    } else if (this->drive_locked && this->medium_present()) {
+        // Mac OS locks the drive at startup even when it is empty. On a real Mac the button then asks the
+        // OS to eject (it unmounts and opens the tray itself); that request is not emulated, so an empty
+        // drive just opens (nothing to unmount), and one with a disc waits for the OS (Finder: Eject).
+        LOG_F(INFO, "CD-ROM: eject button ignored, the drive is locked");
+    } else {
+        this->open_tray();
+    }
+}
+
 bool CdromDrive::consume_media_change() {
     bool pending = this->media_change_pending;
     this->media_change_pending = false;
@@ -61,6 +109,9 @@ bool CdromDrive::consume_media_change() {
 }
 
 bool CdromDrive::insert_image(const std::string& filename) {
+    if (this->tray_open)
+        this->close_tray();   // a disc goes in on the tray, which then closes
+
     if (this->medium_present()) {
         LOG_F(ERROR, "Cannot insert CD-ROM image while media is present");
         return false;

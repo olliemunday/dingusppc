@@ -32,6 +32,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <cinttypes>
 #include <functional>
+#include <vector>
 
 class WindowEvent;
 
@@ -127,6 +128,7 @@ protected:
     uint8_t*    fb_ptr = nullptr;
     int         fb_pitch = 0;
     TimerInfo   refresh_timer;
+    uint64_t    last_screen_update_ns = 0;   // host screen update pacing (start_refresh_task)
     TimerInfo   vbl_end_timer;
     uint64_t    frame_start_time = 0;
 
@@ -142,7 +144,18 @@ protected:
     std::function<void(uint8_t *dst_buf, int dst_pitch)> cursor_ovl_cb = nullptr;
 
 private:
+    bool fb_contents_changed();
+
     Display display;
+
+    // Host-side copy of the last converted guest frame, used to skip the
+    // conversion and texture upload when the guest framebuffer is unchanged.
+    std::vector<uint8_t> fb_shadow;
+    uint32_t    pal_shadow[256] = {0};
+    uint8_t*    shadow_fb_ptr = nullptr;
+    int         shadow_depth  = -1;
+    int         shadow_format = -1;
+    int         frames_since_convert = 0;
 };
 
 class PCIVideoCtrl : public PCIDevice, public VideoCtrlBase {

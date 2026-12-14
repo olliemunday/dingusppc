@@ -51,8 +51,9 @@ public:
     int start_out_stream();
     void close_out_stream();
 
+    class Impl; // Holds private fields (public so the host audio callback can reach it)
+
 private:
-    class Impl; // Holds private fields
     std::unique_ptr<Impl> impl;
 };
 

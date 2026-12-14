@@ -44,7 +44,7 @@ public:
 
     // AtapiCdrom methods
 
-    bool is_device_ready() override { return this->medium_present(); }
+    bool is_device_ready() override { return this->medium_present() && !this->tray_is_open(); }
     uint8_t not_ready_reason() override { return ScsiError::MEDIUM_NOT_PRESENT; }
 
     void perform_packet_command() override;

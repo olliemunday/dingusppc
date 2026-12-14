@@ -21,10 +21,74 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <devices/video/display.h>
 #include <devices/video/videoctrl.h>
+#include <cpu/ppc/ppcemu.h>
 #include <SDL3/SDL.h>
 #include <loguru.hpp>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
 #include <string>
+
+// Headless testing aids (env vars):
+//   DPPC_HEADLESS=1      create a hidden window without OpenGL so the
+//                        dummy/offscreen SDL video drivers work.
+//   DPPC_SHOT=<path>     write the guest framebuffer to <path> (binary PPM)
+//                        at most once per DPPC_SHOT_SECS guest seconds (default 5).
+static const auto g_proc_t0 = std::chrono::steady_clock::now();
+
+static void headless_maybe_shot(const uint8_t *buf, int pitch, int w, int h) {
+    static const char *path = std::getenv("DPPC_SHOT");
+    if (!path || !buf)
+        return;
+    static const double period = std::getenv("DPPC_SHOT_SECS") ?
+        std::atof(std::getenv("DPPC_SHOT_SECS")) : 5.0;
+    // Timed in guest seconds so non-realtime/deterministic runs produce
+    // screenshots at reproducible guest moments.
+    static double last = -1e9;
+    double now = get_virt_time_ns() / 1e9;
+    if (now - last < period)
+        return;
+    last = now;
+    // A "%d" in the path is replaced with whole guest seconds.
+    char name[1024];
+    std::snprintf(name, sizeof(name), path, (int)now);
+    std::string out = name;
+    std::string tmp = out + ".tmp";
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+        return;
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    std::string row(w * 3, '\0');
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src = buf + (size_t)y * pitch;
+        for (int x = 0; x < w; x++) { // ARGB8888 little-endian: B,G,R,A
+            row[x * 3 + 0] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4 + 0];
+        }
+        std::fwrite(row.data(), 1, row.size(), f);
+    }
+    std::fclose(f);
+    std::rename(tmp.c_str(), out.c_str());
+    // Wall-clock stamp so boot timelines can be read from the log.
+    std::fprintf(stderr, "SHOT %s wall=%.2fs\n", out.c_str(),
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - g_proc_t0).count());
+}
+
+bool Display::shot_pending() {
+    static const char *path = std::getenv("DPPC_SHOT");
+    if (!path)
+        return false;
+    static const double period = std::getenv("DPPC_SHOT_SECS") ?
+        std::atof(std::getenv("DPPC_SHOT_SECS")) : 5.0;
+    static double last = -1e9;
+    double now = get_virt_time_ns() / 1e9;
+    if (now - last < period)
+        return false;
+    last = now;
+    return true;
+}
 
 bool g_auto_grab_mouse = false;
 
@@ -100,7 +164,8 @@ bool Display::configure(int width, int height) {
         impl->display_wnd = SDL_CreateWindow(
             "",
             impl->display_w, impl->display_h,
-            SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY
+            std::getenv("DPPC_HEADLESS") ? SDL_WINDOW_HIDDEN :
+            (SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY)
         );
 
         impl->disp_wnd_id = SDL_GetWindowID(impl->display_wnd);
@@ -485,16 +550,20 @@ void Display::update(std::function<void(uint8_t *dst_buf, int dst_pitch)> conver
     uint8_t*    dst_buf = nullptr;
     int         dst_pitch;
 
-    SDL_LockTexture(impl->disp_texture, NULL, (void **)&dst_buf, &dst_pitch);
+    if (convert_fb_cb) {
+        SDL_LockTexture(impl->disp_texture, NULL, (void **)&dst_buf, &dst_pitch);
 
-    // texture update callback to get ARGB data from guest framebuffer
-    convert_fb_cb(dst_buf, dst_pitch);
+        // texture update callback to get ARGB data from guest framebuffer
+        convert_fb_cb(dst_buf, dst_pitch);
 
-    // overlay cursor data if requested
-    if (cursor_ovl_cb != nullptr)
-        cursor_ovl_cb(dst_buf, dst_pitch);
+        // overlay cursor data if requested
+        if (cursor_ovl_cb != nullptr)
+            cursor_ovl_cb(dst_buf, dst_pitch);
 
-    SDL_UnlockTexture(impl->disp_texture);
+        headless_maybe_shot(dst_buf, dst_pitch, impl->display_w, impl->display_h);
+
+        SDL_UnlockTexture(impl->disp_texture);
+    }
     SDL_SetRenderDrawColor(impl->renderer, 0, 0, 0, 255);
     SDL_RenderClear(impl->renderer);
     SDL_RenderTexture(impl->renderer, impl->disp_texture, NULL, &impl->dest_rect);

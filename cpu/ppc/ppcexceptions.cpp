@@ -46,6 +46,8 @@ void ppc_exception_handler(Except_Type exception_type, uint32_t srr1_bits) {
     case Except_Type::EXC_ALIGNMENT:
     case Except_Type::EXC_PROGRAM:
     case Except_Type::EXC_NO_FPU:
+    case Except_Type::EXC_VEC_UNAVAIL:
+    case Except_Type::EXC_ALTIVEC_ASSIST:
         ppc_state.spr[SPR::SRR0]     = ppc_state.pc & 0xFFFFFFFC;
         break;
 
@@ -83,11 +85,18 @@ void ppc_exception_handler(Except_Type exception_type, uint32_t srr1_bits) {
         ABORT_F("Unknown exception occurred: %X\n", (unsigned)exception_type);
         break;
     }
-    ppc_next_instruction_address = uint32_t(exception_type) << 8;
+    if (exception_type == Except_Type::EXC_VEC_UNAVAIL)
+        ppc_next_instruction_address = 0xF20;
+    else
+        ppc_next_instruction_address = uint32_t(exception_type) << 8;
 
-    ppc_state.spr[SPR::SRR1] = (ppc_state.msr & 0x0000FF73) | srr1_bits;
+    // On AltiVec CPUs SRR1 also saves MSR[VEC] and exceptions clear it;
+    // without this an interrupt would silently turn off AltiVec for the
+    // interrupted context when rfi restores the MSR.
+    uint32_t srr1_msr_mask = is_altivec ? (0x0000FF73 | MSR::VEC) : 0x0000FF73;
+    ppc_state.spr[SPR::SRR1] = (ppc_state.msr & srr1_msr_mask) | srr1_bits;
     uint32_t old_msr_val = ppc_state.msr;
-    uint32_t new_msr_val = old_msr_val & 0xFFFB1041;
+    uint32_t new_msr_val = old_msr_val & (is_altivec ? (0xFFFB1041 & ~MSR::VEC) : 0xFFFB1041);
     /* copy MSR[ILE] to MSR[LE] */
     if (!is_601) {
         new_msr_val = (new_msr_val & ~MSR::LE) | !!(new_msr_val & MSR::ILE);
@@ -169,6 +178,10 @@ void ppc_exception_handler(Except_Type exception_type, uint32_t srr1_bits) {
 
     case Except_Type::EXC_NO_FPU:
         exc_descriptor = "Floating-Point unavailable exception occurred";
+        break;
+
+    case Except_Type::EXC_VEC_UNAVAIL:
+        exc_descriptor = "AltiVec unavailable exception occurred";
         break;
 
     case Except_Type::EXC_DECR:

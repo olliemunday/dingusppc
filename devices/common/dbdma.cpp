@@ -253,8 +253,21 @@ DBDMA_State DMAChannel::dbdma_loop_iteration() {
 
 void DMAChannel::dbdma_loop_timed(bool is_immediate) {
     std::unique_lock<std::mutex> lk(this->dbdma_loop_mtx, std::defer_lock);
-    if (this->is_threaded && !lk.try_lock())
+    if (this->is_threaded && !lk.try_lock()) {
+        // The host audio thread is running an immediate step (pull_data ->
+        // schedule_cmd(-1)). A timed step must not just drop out here: its
+        // one-shot timer has already fired, so returning would leave
+        // interpret_running set with no timer queued, and every later
+        // schedule_cmd would then see "already running" and give up. The
+        // channel stays ACTIVE forever (the ROM hung in its startup chime
+        // loop polling the audio DBDMA status). Retry shortly instead.
+        if (!is_immediate) {
+            TimerManager::get_instance()->add_oneshot_timer(this->interpret_timer, 500, [this](uint64_t, uint64_t) {
+                this->dbdma_loop_timed();
+            });
+        }
         return;
+    }
 
     bool continue_loop;
     DBDMA_State state = this->dbdma_loop_iteration();
@@ -279,8 +292,10 @@ void DMAChannel::dbdma_loop_timed(bool is_immediate) {
                 this->dbdma_loop_timed();
             });
         }
-        else
+        else {
+            std::lock_guard<std::mutex> ilk(this->interpret_mtx);
             this->interpret_running = false;
+        }
     }
 }
 
@@ -526,6 +541,12 @@ void DMAChannel::reg_write(uint32_t offset, uint32_t value, int size) {
                 }
                 if (!(this->ch_stat & CH_STAT_ACTIVE)) {
                     this->ch_stat |= CH_STAT_ACTIVE | CH_STAT_RUN;
+                    // A command cut short when RUN was cleared is abandoned: a restarted
+                    // channel fetches the command at CommandPtr. Left set, the interpreter
+                    // kept "transferring" the old INPUT command and never read the new
+                    // program (Mac OS 9's serial driver then waited forever on FLUSH).
+                    this->cmd_in_progress = false;
+                    this->queue_len = 0;
                     if (loguru::Verbosity_DBDMA <= loguru::current_verbosity_cutoff()) {
                         dump_program(this->cmd_ptr, -1, true);
                     }

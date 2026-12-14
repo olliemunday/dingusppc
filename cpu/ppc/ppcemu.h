@@ -81,6 +81,38 @@ fpscr = FP Status and Condition Register
    sr = Segment Register
 **/
 
+/** AltiVec vector register.
+    Elements are stored in reverse order relative to the PowerPC numbering so
+    that the whole register reads as one little-endian 128-bit value on
+    little-endian hosts (x86, arm64, wasm). PowerPC byte element i lives in
+    u8[15 - i], halfword element i in u16[7 - i], word element i in u32[3 - i].
+    Use the VEC_B/VEC_H/VEC_W/VEC_F accessors when element order matters. */
+union VecReg {
+    uint8_t  u8[16];
+    int8_t   s8[16];
+    uint16_t u16[8];
+    int16_t  s16[8];
+    uint32_t u32[4];
+    int32_t  s32[4];
+    float    f32[4];
+    uint64_t u64[2];
+};
+
+#define VEC_B(v, i) ((v).u8[15 - (i)])
+#define VEC_SB(v, i) ((v).s8[15 - (i)])
+#define VEC_H(v, i) ((v).u16[7 - (i)])
+#define VEC_SH(v, i) ((v).s16[7 - (i)])
+#define VEC_W(v, i) ((v).u32[3 - (i)])
+#define VEC_SW(v, i) ((v).s32[3 - (i)])
+#define VEC_F(v, i) ((v).f32[3 - (i)])
+
+namespace VSCR {
+enum : uint32_t {
+    SAT = 1u << 0,   // saturation occurred (sticky)
+    NJ  = 1u << 16,  // non-Java mode: denormals flushed to zero
+};
+}
+
 typedef struct struct_ppc_state {
     FPR_storage fpr[32];
     uint32_t pc;    // Referred as the CIA in the PPC manual
@@ -95,6 +127,8 @@ typedef struct struct_ppc_state {
 #if SUPPORTS_PPC_LITTLE_ENDIAN_MODE
     bool is_LE;
 #endif
+    alignas(16) VecReg vr[32]; // AltiVec vector registers (G4)
+    uint32_t vscr;             // AltiVec status and control register
 } SetPRS;
 
 extern SetPRS ppc_state;
@@ -122,6 +156,7 @@ enum SPR : int {
     SDR1    = 25,
     SRR0    = 26,
     SRR1    = 27,
+    VRSAVE  = 256, // AltiVec register save mask (G4)
     TBL_U   = 268, // user mode TBL
     TBU_U   = 269, // user mode TBU
     SPRG0   = 272,
@@ -132,6 +167,10 @@ enum SPR : int {
     TBL_S   = 284, // supervisor TBL
     TBU_S   = 285, // supervisor TBU
     PVR     = 287,
+    UMMCR2  = 928, // user MMCR2 (7400)
+    UBAMR   = 935, // user BAMR (7400)
+    MMCR2   = 944, // (7400)
+    BAMR    = 951, // breakpoint address mask (7400)
     MMCR0   = 952,
     PMC1    = 953,
     PMC2    = 954,
@@ -142,6 +181,12 @@ enum SPR : int {
     SDA     = 959,
     HID0    = 1008,
     HID1    = 1009,
+    IABR    = 1010,
+    DABR    = 1013,
+    MSSCR0  = 1014, // memory subsystem control (7400)
+    MSSCR1  = 1015, // memory subsystem debug (7400)
+    L2CR    = 1017,
+    ICTC    = 1019, // instruction cache throttling (750/7400)
     THRM1   = 1020,
     THRM2   = 1021,
     THRM3   = 1022,
@@ -158,7 +203,17 @@ enum PPC_VER : uint32_t {
     MPC750      = 0x00080200,
     MPC604E     = 0x00090202,
     MPC970MP    = 0x00440100,
+    MPC7400     = 0x000C0209, // G4 "Max", rev 2.9 (as in Sawtooth/Yikes G4)
+    MPC7410     = 0x800C1104, // G4 "Nitro", rev 1.4
 };
+
+inline bool ppc_ver_has_altivec(uint32_t pvr) {
+    uint32_t family = pvr >> 16;
+    return family == 0x000C || family == 0x800C || // 7400/7410
+           family == 0x8000 || family == 0x8001 || // 7450/7455
+           family == 0x8002 || family == 0x8003 || // 7457/7447A
+           family == 0x8004;                       // 7448
+}
 
 /**
 typedef struct struct_ppc64_state {
@@ -359,6 +414,10 @@ enum class Except_Type {
     EXC_INST_ADDR_BP    = 0x13,
     EXC_SYS_MGMT_INT    = 0x14,
     EXC_THRM_MGMT_INT   = 0x17,
+    EXC_ALTIVEC_ASSIST  = 0x16,
+    // AltiVec unavailable. Its vector (0xF20) is not a multiple of 0x100,
+    // so the exception handler special-cases this value.
+    EXC_VEC_UNAVAIL     = 0xF2,
 };
 
 /** Program Exception subclasses. */
@@ -552,6 +611,169 @@ extern void do_ctx_sync(void);
 // The functions used by the PowerPC processor
 
 namespace dppc_interpreter {
+
+#ifdef DPPC_ALTIVEC
+// AltiVec (G4) instructions, implemented in ppcaltivec.cpp
+extern void altivec_lvsl(uint32_t opcode);
+extern void altivec_lvsr(uint32_t opcode);
+extern void altivec_dst(uint32_t opcode);
+extern void altivec_dstst(uint32_t opcode);
+extern void altivec_dss(uint32_t opcode);
+extern void altivec_lvebx(uint32_t opcode);
+extern void altivec_lvehx(uint32_t opcode);
+extern void altivec_lvewx(uint32_t opcode);
+extern void altivec_lvx(uint32_t opcode);
+extern void altivec_lvxl(uint32_t opcode);
+extern void altivec_stvebx(uint32_t opcode);
+extern void altivec_stvehx(uint32_t opcode);
+extern void altivec_stvewx(uint32_t opcode);
+extern void altivec_stvx(uint32_t opcode);
+extern void altivec_stvxl(uint32_t opcode);
+extern void altivec_vmhaddshs(uint32_t opcode);
+extern void altivec_vmhraddshs(uint32_t opcode);
+extern void altivec_vmladduhm(uint32_t opcode);
+extern void altivec_vmsumubm(uint32_t opcode);
+extern void altivec_vmsummbm(uint32_t opcode);
+extern void altivec_vmsumuhm(uint32_t opcode);
+extern void altivec_vmsumuhs(uint32_t opcode);
+extern void altivec_vmsumshm(uint32_t opcode);
+extern void altivec_vmsumshs(uint32_t opcode);
+extern void altivec_vsel(uint32_t opcode);
+extern void altivec_vperm(uint32_t opcode);
+extern void altivec_vsldoi(uint32_t opcode);
+extern void altivec_vmaddfp(uint32_t opcode);
+extern void altivec_vnmsubfp(uint32_t opcode);
+extern void altivec_vaddubm(uint32_t opcode);
+extern void altivec_vmaxub(uint32_t opcode);
+extern void altivec_vrlb(uint32_t opcode);
+extern void altivec_vmuloub(uint32_t opcode);
+extern void altivec_vaddfp(uint32_t opcode);
+extern void altivec_vmrghb(uint32_t opcode);
+extern void altivec_vpkuhum(uint32_t opcode);
+extern void altivec_vadduhm(uint32_t opcode);
+extern void altivec_vmaxuh(uint32_t opcode);
+extern void altivec_vrlh(uint32_t opcode);
+extern void altivec_vmulouh(uint32_t opcode);
+extern void altivec_vsubfp(uint32_t opcode);
+extern void altivec_vmrghh(uint32_t opcode);
+extern void altivec_vpkuwum(uint32_t opcode);
+extern void altivec_vadduwm(uint32_t opcode);
+extern void altivec_vmaxuw(uint32_t opcode);
+extern void altivec_vrlw(uint32_t opcode);
+extern void altivec_vmrghw(uint32_t opcode);
+extern void altivec_vpkuhus(uint32_t opcode);
+extern void altivec_vpkuwus(uint32_t opcode);
+extern void altivec_vmaxsb(uint32_t opcode);
+extern void altivec_vslb(uint32_t opcode);
+extern void altivec_vmulosb(uint32_t opcode);
+extern void altivec_vrefp(uint32_t opcode);
+extern void altivec_vmrglb(uint32_t opcode);
+extern void altivec_vpkshus(uint32_t opcode);
+extern void altivec_vmaxsh(uint32_t opcode);
+extern void altivec_vslh(uint32_t opcode);
+extern void altivec_vmulosh(uint32_t opcode);
+extern void altivec_vrsqrtefp(uint32_t opcode);
+extern void altivec_vmrglh(uint32_t opcode);
+extern void altivec_vpkswus(uint32_t opcode);
+extern void altivec_vaddcuw(uint32_t opcode);
+extern void altivec_vmaxsw(uint32_t opcode);
+extern void altivec_vslw(uint32_t opcode);
+extern void altivec_vexptefp(uint32_t opcode);
+extern void altivec_vmrglw(uint32_t opcode);
+extern void altivec_vpkshss(uint32_t opcode);
+extern void altivec_vsl(uint32_t opcode);
+extern void altivec_vlogefp(uint32_t opcode);
+extern void altivec_vpkswss(uint32_t opcode);
+extern void altivec_vaddubs(uint32_t opcode);
+extern void altivec_vminub(uint32_t opcode);
+extern void altivec_vsrb(uint32_t opcode);
+extern void altivec_vmuleub(uint32_t opcode);
+extern void altivec_vrfin(uint32_t opcode);
+extern void altivec_vspltb(uint32_t opcode);
+extern void altivec_vupkhsb(uint32_t opcode);
+extern void altivec_vadduhs(uint32_t opcode);
+extern void altivec_vminuh(uint32_t opcode);
+extern void altivec_vsrh(uint32_t opcode);
+extern void altivec_vmuleuh(uint32_t opcode);
+extern void altivec_vrfiz(uint32_t opcode);
+extern void altivec_vsplth(uint32_t opcode);
+extern void altivec_vupkhsh(uint32_t opcode);
+extern void altivec_vadduws(uint32_t opcode);
+extern void altivec_vminuw(uint32_t opcode);
+extern void altivec_vsrw(uint32_t opcode);
+extern void altivec_vrfip(uint32_t opcode);
+extern void altivec_vspltw(uint32_t opcode);
+extern void altivec_vupklsb(uint32_t opcode);
+extern void altivec_vsr(uint32_t opcode);
+extern void altivec_vrfim(uint32_t opcode);
+extern void altivec_vupklsh(uint32_t opcode);
+extern void altivec_vaddsbs(uint32_t opcode);
+extern void altivec_vminsb(uint32_t opcode);
+extern void altivec_vsrab(uint32_t opcode);
+extern void altivec_vmulesb(uint32_t opcode);
+extern void altivec_vcfux(uint32_t opcode);
+extern void altivec_vspltisb(uint32_t opcode);
+extern void altivec_vpkpx(uint32_t opcode);
+extern void altivec_vaddshs(uint32_t opcode);
+extern void altivec_vminsh(uint32_t opcode);
+extern void altivec_vsrah(uint32_t opcode);
+extern void altivec_vmulesh(uint32_t opcode);
+extern void altivec_vcfsx(uint32_t opcode);
+extern void altivec_vspltish(uint32_t opcode);
+extern void altivec_vupkhpx(uint32_t opcode);
+extern void altivec_vaddsws(uint32_t opcode);
+extern void altivec_vminsw(uint32_t opcode);
+extern void altivec_vsraw(uint32_t opcode);
+extern void altivec_vctuxs(uint32_t opcode);
+extern void altivec_vspltisw(uint32_t opcode);
+extern void altivec_vctsxs(uint32_t opcode);
+extern void altivec_vupklpx(uint32_t opcode);
+extern void altivec_vsububm(uint32_t opcode);
+extern void altivec_vavgub(uint32_t opcode);
+extern void altivec_vand(uint32_t opcode);
+extern void altivec_vmaxfp(uint32_t opcode);
+extern void altivec_vslo(uint32_t opcode);
+extern void altivec_vsubuhm(uint32_t opcode);
+extern void altivec_vavguh(uint32_t opcode);
+extern void altivec_vandc(uint32_t opcode);
+extern void altivec_vminfp(uint32_t opcode);
+extern void altivec_vsro(uint32_t opcode);
+extern void altivec_vsubuwm(uint32_t opcode);
+extern void altivec_vavguw(uint32_t opcode);
+extern void altivec_vor(uint32_t opcode);
+extern void altivec_vxor(uint32_t opcode);
+extern void altivec_vavgsb(uint32_t opcode);
+extern void altivec_vnor(uint32_t opcode);
+extern void altivec_vavgsh(uint32_t opcode);
+extern void altivec_vsubcuw(uint32_t opcode);
+extern void altivec_vavgsw(uint32_t opcode);
+extern void altivec_vsububs(uint32_t opcode);
+extern void altivec_mfvscr(uint32_t opcode);
+extern void altivec_vsum4ubs(uint32_t opcode);
+extern void altivec_vsubuhs(uint32_t opcode);
+extern void altivec_mtvscr(uint32_t opcode);
+extern void altivec_vsum4shs(uint32_t opcode);
+extern void altivec_vsubuws(uint32_t opcode);
+extern void altivec_vsum2sws(uint32_t opcode);
+extern void altivec_vsubsbs(uint32_t opcode);
+extern void altivec_vsum4sbs(uint32_t opcode);
+extern void altivec_vsubshs(uint32_t opcode);
+extern void altivec_vsubsws(uint32_t opcode);
+extern void altivec_vsumsws(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpequbx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpequhx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpequwx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpeqfpx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgefpx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtubx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtuhx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtuwx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtfpx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtsbx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtshx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpgtswx(uint32_t opcode);
+template <field_rc rec> extern void altivec_vcmpbfpx(uint32_t opcode);
+#endif
 template <field_lk l, field_601 for601> extern void ppc_bcctr(uint32_t opcode);
 template <field_lk l> extern void ppc_bclr(uint32_t opcode);
 extern void ppc_crand(uint32_t opcode);
@@ -777,7 +999,53 @@ void set_reg(std::string reg_name, uint64_t val); /* set reg_name to val */
 extern uint64_t increment_instruction_period();
 extern uint64_t decrement_instruction_period();
 extern uint64_t get_instruction_period();
-extern void branch_folding();
+
+// Taken relative branches are folded (cost no guest time) in non-realtime
+// mode. Inline: it runs on every taken bc.
+extern std::atomic<bool> g_realtime;
+extern std::atomic<bool> g_paced;
+extern uint64_t g_virt_time;
+extern uint64_t g_instruction_period;
+// High-level emulation of hot guest routines (ppchle.cpp).
+// hle_call() is checked on every call (bl, bcctr): a direct-mapped cache
+// of call targets rejects the common case (not an HLE routine) inline.
+struct HleCacheEntry {
+    uint32_t addr;
+    uint8_t  kind;     // 0 = unknown, 1 = none, >1 = routine
+    uint8_t  recheck;  // "none" entries are re-identified when this wraps
+};
+constexpr uint32_t HLE_CACHE_SIZE = 4096;
+extern HleCacheEntry hle_cache[HLE_CACHE_SIZE];
+extern bool g_hle_enabled;
+extern bool hle_try_call(uint32_t target);
+// Loop-level HLE (ppchle.cpp): blocks that start a known hot guest loop are
+// tagged when decoded and run natively by the block dispatcher.
+enum : uint8_t { HLE_LOOP_NONE = 0, HLE_LOOP_QT_MOVIE, HLE_LOOP_CG_COPY };
+extern uint8_t hle_loop_identify(uint32_t pc, const uint8_t* code);
+extern uint32_t hle_loop_run(uint8_t kind, uint32_t pc, const uint8_t* code, uint32_t budget,
+                             uint64_t now, uint64_t period);
+
+// Returns true when the call to target was executed natively; the caller
+// then continues at LR.
+inline bool hle_call(uint32_t target) {
+    HleCacheEntry& e = hle_cache[(target >> 2) & (HLE_CACHE_SIZE - 1)];
+    if (e.addr == target && e.kind == 1 && --e.recheck) [[likely]]
+        return false;
+    return g_hle_enabled && hle_try_call(target);
+}
+
+// Pre-decoded block cache invalidation (ppcexec.cpp).
+extern void blk_invalidate_ea(uint32_t ea);
+extern void blk_invalidate_all();
+// JIT region links (ppcexec.cpp): drop all links / pick the epoch of the
+// current ITLB mode and MSR[FP] state.
+extern void jit_link_invalidate();
+extern void jit_link_select();
+
+inline void branch_folding() {
+    if (!g_realtime.load(std::memory_order_relaxed))
+        g_virt_time -= g_instruction_period;
+}
 
 /* realtime clock control */
 extern bool toggle_g_realtime();

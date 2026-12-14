@@ -90,6 +90,11 @@ private:
     char * buffer = new char[1 <<17];
     
     TimerInfo signal_ready_timer;
+    // A read or write whose data is not here yet (a disk streamed over the network): the drive stays busy and the
+    // command runs again when this fires, so the guest keeps running instead of the emulator blocking.
+    TimerInfo media_wait_timer;
+    bool media_ready(uint32_t sec_count_reg, bool lba48);
+    void device_reset(bool is_soft_reset) override;
 };
 
 #endif // ATA_HARD_DISK_H

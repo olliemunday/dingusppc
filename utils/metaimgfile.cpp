@@ -367,6 +367,22 @@ uint64_t MetaImgFile::read(void* buf, uint64_t offset, uint64_t length) const
     return pos - offset;
 }
 
+bool MetaImgFile::ready(uint64_t offset, uint64_t length) const
+{
+    uint64_t end = offset + length;
+    for (auto it = this->chunks.begin(); it != this->chunks.end(); it++) {
+        MetaChunk *chunk = it->get();
+        if (end <= chunk->chunk_begin)
+            break;
+        if (offset < chunk->chunk_end) {
+            uint64_t b = std::max(chunk->chunk_begin, offset), e = std::min(chunk->chunk_end, end);
+            if (!chunk->ready(b - chunk->chunk_begin + chunk->src_offset, e - b))
+                return false;
+        }
+    }
+    return true;
+}
+
 uint64_t MetaImgFile::write(const void* buf, uint64_t offset, uint64_t length)
 {
     uint64_t end = offset + length;

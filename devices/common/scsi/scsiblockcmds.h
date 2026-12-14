@@ -64,6 +64,7 @@ public:
 protected:
     virtual void    process_command() override;
     virtual void    eject_medium();
+    virtual void    load_medium() {}
 
     uint32_t    get_lba();
 

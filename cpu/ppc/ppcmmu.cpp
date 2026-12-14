@@ -498,43 +498,25 @@ constexpr uint32_t TLB_SIZE        = 4096;
 constexpr uint32_t TLB2_WAYS       = 4;
 constexpr uint32_t TLB_INVALID_TAG = 0xFFFFFFFF;
 
-enum TLBFlags : uint16_t {
-    PAGE_MEM      = 1 << 0, // memory page backed by host memory
-    PAGE_IO       = 1 << 1, // memory mapped I/O page
-    PAGE_NOPHYS   = 1 << 2, // no physical storage for this page (unmapped)
-    TLBE_FROM_BAT = 1 << 3, // TLB entry has been translated with BAT
-    TLBE_FROM_PAT = 1 << 4, // TLB entry has been translated with PAT
-    PAGE_WRITABLE = 1 << 5, // page is writable
-    PTE_SET_C     = 1 << 6, // tells if C bit of the PTE needs to be updated
-    TLBE_CTX_TRACKED = 1 << 7, // entry pointer is in gTrackedIEntries or gTrackedDEntries
-};
+static_assert(TLB_SIZE == PPC_TLB1_SIZE, "TLB size mismatch");
 
-constexpr uint16_t TLBE_FROM_TRANSLATION =
-    TLBFlags::TLBE_FROM_BAT | TLBFlags::TLBE_FROM_PAT;
 
-typedef struct TLBEntry {
-    uint32_t    tag;
-    uint16_t    flags;
-    uint16_t    lru_bits;
-    union {
-        struct { // for memory pages
-            int64_t host_va_offs_r;
-            int64_t host_va_offs_w;
-        };
-        struct { // for MMIO pages
-            AddressMapEntry*    rgn_desc;
-            int64_t             dev_base_va;
-        };
-    };
-    uint32_t phys_tag;
-    uint32_t reserved;
-} TLBEntry;
+// Track slots populated by either page or block address translation, per
+// TLB type and MMU mode. Context changes can then invalidate only populated
+// slots without adding a generation check to every TLB lookup.
+extern uint8_t CurITLBMode, CurDTLBMode;
+static inline unsigned tlb_mode_slot(uint8_t mode) { return mode == 2 ? 1 : mode == 3 ? 2 : 0; }
+// [0] = ITLB, [1] = DTLB; second index = tlb_mode_slot(mode)
+static std::vector<TLBEntry *> gTrackedEntries[2][3];
 
-// Track slots populated by either page or block address translation. Context
-// changes can then invalidate only populated slots without adding a generation
-// check to every TLB lookup.
-static std::vector<TLBEntry *> gTrackedIEntries;
-static std::vector<TLBEntry *> gTrackedDEntries;
+// Segment registers and SDR1 that the page translations cached for a mode
+// were made with. Mac OS X loads different segment registers on every
+// kernel entry and exit; flushing all page translations each time (twice per
+// system call or interrupt) cost far more than the page walks themselves.
+// The supervisor and user TLBs are separate, so each keeps its entries until
+// it is used again with different segment registers (tlb_validate_ctx).
+static uint32_t gCtxSr[2][3][16], gCtxSdr1[2][3];
+static bool gPendingCtxValidate = false;
 
 // TLBE_FROM_* sources awaiting invalidation at the next context sync.
 static uint16_t gPendingIInvalidationSources = 0;
@@ -549,47 +531,87 @@ static void track_translated_entry(TLBEntry *tlb_entry)
 
     tlb_entry->flags |= TLBFlags::TLBE_CTX_TRACKED;
     if (tlb_type == TLBType::ITLB)
-        gTrackedIEntries.push_back(tlb_entry);
+        gTrackedEntries[0][tlb_mode_slot(CurITLBMode)].push_back(tlb_entry);
     else
-        gTrackedDEntries.push_back(tlb_entry);
+        gTrackedEntries[1][tlb_mode_slot(CurDTLBMode)].push_back(tlb_entry);
 }
 
-static void tlb_invalidate_tracked_entries(std::vector<TLBEntry *> &tracked_entries,
-                                           uint16_t sources)
+// Invalidate the tracked entries of one TLB type and mode that `drop`
+// selects (called with the entry and its TLBE_FROM_* source).
+template <class Pred>
+static void tlb_invalidate_tracked(unsigned type, unsigned slot, Pred drop)
 {
-    size_t retained_count = 0;
+    std::vector<TLBEntry *> &tracked_entries = gTrackedEntries[type][slot];
+    size_t retained_count = 0, dropped = 0;
     for (TLBEntry *tlb_entry : tracked_entries) {
         uint16_t source = tlb_entry->flags & TLBE_FROM_TRANSLATION;
-        if (source & sources) {
-            tlb_entry->tag = TLB_INVALID_TAG;
-            tlb_entry->flags &= ~TLBFlags::TLBE_CTX_TRACKED;
-        } else if (source) {
+        if (source && tlb_entry->tag != TLB_INVALID_TAG && !drop(tlb_entry, source)) {
             tracked_entries[retained_count++] = tlb_entry;
         } else {
+            if (source && tlb_entry->tag != TLB_INVALID_TAG) {
+                tlb_entry->tag = TLB_INVALID_TAG;
+                dropped++;
+            }
             tlb_entry->flags &= ~TLBFlags::TLBE_CTX_TRACKED;
         }
     }
     tracked_entries.resize(retained_count);
+    if (type == 0 && dropped)
+        jit_link_invalidate();   // instruction translations went away
+}
+
+static void tlb_invalidate_sources(unsigned type, uint16_t sources)
+{
+    for (unsigned slot = 0; slot < 3; slot++)
+        tlb_invalidate_tracked(type, slot, [sources](TLBEntry *, uint16_t source) {
+            return (source & sources) != 0; });
+}
+
+// The TLB of `mode` is (about to be) in use: drop its page translations for
+// segments whose register differs from the one they were made with.
+static void tlb_validate_ctx(unsigned type, uint8_t mode)
+{
+    const unsigned slot = tlb_mode_slot(mode);
+    if (!slot)
+        return;   // translation off: nothing comes from the page tables
+    uint32_t *snap = gCtxSr[type][slot];
+    // runs on every mode switch: usually nothing differs
+    uint32_t diff = gCtxSdr1[type][slot] ^ ppc_state.spr[SPR::SDR1];
+    for (unsigned i = 0; i < 16; i++)
+        diff |= snap[i] ^ ppc_state.sr[i];
+    if (!diff)
+        return;
+    uint32_t changed = 0;
+    for (unsigned i = 0; i < 16; i++)
+        if (snap[i] != ppc_state.sr[i])
+            changed |= 1u << i;
+    if (gCtxSdr1[type][slot] != ppc_state.spr[SPR::SDR1])
+        changed = 0xFFFF;
+    // the 601's block translation looks at the segment registers too
+    const uint16_t sources = is_601 ? uint16_t(TLBE_FROM_TRANSLATION) : uint16_t(TLBFlags::TLBE_FROM_PAT);
+    tlb_invalidate_tracked(type, slot, [changed, sources](TLBEntry *e, uint16_t source) {
+        return (source & sources) && ((changed >> (e->tag >> 28)) & 1); });
+    std::memcpy(snap, ppc_state.sr, sizeof(ppc_state.sr));
+    gCtxSdr1[type][slot] = ppc_state.spr[SPR::SDR1];
+}
+
+static void tlb_ctx_sync_validate()
+{
+    gPendingCtxValidate = false;
+    tlb_validate_ctx(0, CurITLBMode);
+    tlb_validate_ctx(1, CurDTLBMode);
 }
 
 template <const TLBType tlb_type>
 static void tlb_invalidate_tracked_entries()
 {
-    uint16_t *pending_sources;
-    std::vector<TLBEntry *> *tracked_entries;
-
-    if (tlb_type == TLBType::ITLB) {
-        pending_sources = &gPendingIInvalidationSources;
-        tracked_entries = &gTrackedIEntries;
-    } else {
-        pending_sources = &gPendingDInvalidationSources;
-        tracked_entries = &gTrackedDEntries;
-    }
+    uint16_t *pending_sources = tlb_type == TLBType::ITLB ?
+        &gPendingIInvalidationSources : &gPendingDInvalidationSources;
 
     if (!*pending_sources)
         return;
 
-    tlb_invalidate_tracked_entries(*tracked_entries, *pending_sources);
+    tlb_invalidate_sources(tlb_type == TLBType::ITLB ? 0 : 1, *pending_sources);
     *pending_sources = 0;
 }
 
@@ -695,6 +717,8 @@ void mmu_change_mode()
                 break;
         }
         CurITLBMode = mmu_mode;
+        jit_link_select();
+        tlb_validate_ctx(0, mmu_mode);
     }
 
     // then switch DTLB tables
@@ -719,6 +743,7 @@ void mmu_change_mode()
                 break;
         }
         CurDTLBMode = mmu_mode;
+        tlb_validate_ctx(1, mmu_mode);
     }
 }
 
@@ -1246,8 +1271,8 @@ void tlb_flush_all_pat()
     pat_flushes_total++;
 #endif
 
-    tlb_invalidate_tracked_entries(gTrackedIEntries, TLBE_FROM_PAT);
-    tlb_invalidate_tracked_entries(gTrackedDEntries, TLBE_FROM_PAT);
+    tlb_invalidate_sources(0, TLBE_FROM_PAT);
+    tlb_invalidate_sources(1, TLBE_FROM_PAT);
 }
 
 static void mpc601_bat_update(uint32_t bat_reg)
@@ -1336,10 +1361,13 @@ static void ppc_dbat_update(uint32_t bat_reg)
 
 void mmu_pat_ctx_changed()
 {
-    // Page address translation context changed so invalidate all PAT entries
-    // from both ITLB and DTLB.
-    schedule_tlb_invalidation(TLBType::ITLB, TLBFlags::TLBE_FROM_PAT);
-    schedule_tlb_invalidation(TLBType::DTLB, TLBFlags::TLBE_FROM_PAT);
+    // A segment register or SDR1 changed. At the next context sync, drop
+    // the page translations of the TLBs in use that it affects; the other
+    // modes' TLBs are checked when they are switched to (mmu_change_mode).
+    if (!gPendingCtxValidate) {
+        gPendingCtxValidate = true;
+        add_ctx_sync_action(&tlb_ctx_sync_validate);
+    }
 }
 
 #if SUPPORTS_PPC_LITTLE_ENDIAN_MODE
@@ -1367,7 +1395,7 @@ template <class T>
 static void write_unaligned(uint32_t opcode, uint32_t guest_va, uint8_t *host_va, T value ARGS_SWAP_MUNGED);
 
 template <class T>
-inline T mmu_read_vmem(uint32_t opcode, uint32_t guest_va)
+T mmu_read_vmem_slow(uint32_t opcode, uint32_t guest_va)
 {
 #if SUPPORTS_PPC_LITTLE_ENDIAN_MODE || SUPPORTS_MEMORY_CTRL_ENDIAN_MODE
     bool munged = false;
@@ -1561,13 +1589,13 @@ inline T mmu_read_vmem(uint32_t opcode, uint32_t guest_va)
 }
 
 // explicitely instantiate all required mmu_read_vmem variants
-template uint8_t  mmu_read_vmem<uint8_t>(uint32_t opcode, uint32_t guest_va);
-template uint16_t mmu_read_vmem<uint16_t>(uint32_t opcode, uint32_t guest_va);
-template uint32_t mmu_read_vmem<uint32_t>(uint32_t opcode, uint32_t guest_va);
-template uint64_t mmu_read_vmem<uint64_t>(uint32_t opcode, uint32_t guest_va);
+template uint8_t  mmu_read_vmem_slow<uint8_t>(uint32_t opcode, uint32_t guest_va);
+template uint16_t mmu_read_vmem_slow<uint16_t>(uint32_t opcode, uint32_t guest_va);
+template uint32_t mmu_read_vmem_slow<uint32_t>(uint32_t opcode, uint32_t guest_va);
+template uint64_t mmu_read_vmem_slow<uint64_t>(uint32_t opcode, uint32_t guest_va);
 
 template <class T>
-inline void mmu_write_vmem(uint32_t opcode, uint32_t guest_va, T value)
+void mmu_write_vmem_slow(uint32_t opcode, uint32_t guest_va, T value)
 {
 #if SUPPORTS_PPC_LITTLE_ENDIAN_MODE || SUPPORTS_MEMORY_CTRL_ENDIAN_MODE
     bool munged = false;
@@ -1761,10 +1789,10 @@ inline void mmu_write_vmem(uint32_t opcode, uint32_t guest_va, T value)
 }
 
 // explicitely instantiate all required mmu_write_vmem variants
-template void mmu_write_vmem<uint8_t> (uint32_t opcode, uint32_t guest_va, uint8_t value);
-template void mmu_write_vmem<uint16_t>(uint32_t opcode, uint32_t guest_va, uint16_t value);
-template void mmu_write_vmem<uint32_t>(uint32_t opcode, uint32_t guest_va, uint32_t value);
-template void mmu_write_vmem<uint64_t>(uint32_t opcode, uint32_t guest_va, uint64_t value);
+template void mmu_write_vmem_slow<uint8_t> (uint32_t opcode, uint32_t guest_va, uint8_t value);
+template void mmu_write_vmem_slow<uint16_t>(uint32_t opcode, uint32_t guest_va, uint16_t value);
+template void mmu_write_vmem_slow<uint32_t>(uint32_t opcode, uint32_t guest_va, uint32_t value);
+template void mmu_write_vmem_slow<uint64_t>(uint32_t opcode, uint32_t guest_va, uint64_t value);
 
 template <class T>
 static T read_unaligned(uint32_t opcode, uint32_t guest_va, uint8_t *host_va ARGS_SWAP_MUNGED)
@@ -2217,8 +2245,23 @@ bool mmu_translate_dbg(uint32_t guest_va, uint32_t &guest_pa, int is_write) {
     return is_mapped;
 }
 
+// Like mmu_translate_dbg, but for native (HLE) accesses on behalf of the
+// guest: writes additionally require a writable translation.
+bool mmu_translate_hle(uint32_t guest_va, uint32_t &guest_pa, bool is_write) {
+    if (!mmu_translate_dbg(guest_va, guest_pa, is_write))
+        return false;
+    if (is_write) {
+        const uint32_t tag = guest_va & ~0xFFFUL;
+        TLBEntry *e = lookup_tlb<TLBType::DTLB>(guest_va, tag).matched_entry;
+        if (!e || !(e->flags & TLBFlags::PAGE_WRITABLE) || !(e->flags & TLBFlags::PTE_SET_C))
+            return false;
+    }
+    return true;
+}
+
 template <std::size_t N>
 static void invalidate_tlb_entries(std::array<TLBEntry, N> &tlb) {
+    jit_link_invalidate();
     for (auto &tlb_el : tlb) {
         tlb_el.tag = TLB_INVALID_TAG;
         tlb_el.flags = 0;
@@ -2230,12 +2273,38 @@ static void invalidate_tlb_entries(std::array<TLBEntry, N> &tlb) {
     }
 }
 
+// Drop every cached translation in all MMU modes. Needed when the physical
+// address map changes (e.g. a PCI BAR moves a RAM-backed aperture), since
+// TLB entries cache host pointers and region descriptors.
+void mmu_flush_all_tlbs()
+{
+    invalidate_tlb_entries(itlb1_mode1);
+    invalidate_tlb_entries(itlb1_mode2);
+    invalidate_tlb_entries(itlb1_mode3);
+    invalidate_tlb_entries(itlb2_mode1);
+    invalidate_tlb_entries(itlb2_mode2);
+    invalidate_tlb_entries(itlb2_mode3);
+    invalidate_tlb_entries(dtlb1_mode1);
+    invalidate_tlb_entries(dtlb1_mode2);
+    invalidate_tlb_entries(dtlb1_mode3);
+    invalidate_tlb_entries(dtlb2_mode1);
+    invalidate_tlb_entries(dtlb2_mode2);
+    invalidate_tlb_entries(dtlb2_mode3);
+    for (auto &t : gTrackedEntries)
+        for (auto &m : t)
+            m.clear();
+    last_ptab_area.start = 0xFFFFFFFFU;
+    last_ptab_area.end = 0;
+    last_ptab_area.mem_ptr = nullptr;
+}
+
 void ppc_mmu_init()
 {
     gPendingIInvalidationSources = 0;
     gPendingDInvalidationSources = 0;
-    gTrackedIEntries.clear();
-    gTrackedDEntries.clear();
+    for (auto &t : gTrackedEntries)
+        for (auto &m : t)
+            m.clear();
 
     last_ptab_area  = {0xFFFFFFFF, 0xFFFFFFFF, 0, 0, nullptr, nullptr};
 

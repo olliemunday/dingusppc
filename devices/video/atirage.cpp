@@ -27,6 +27,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <devices/deviceregistry.h>
 #include <devices/video/atirage.h>
 #include <devices/video/displayid.h>
+#include <devices/memctrl/memctrlbase.h>
+#include <cpu/ppc/ppcmmu.h>
 #include <loguru.hpp>
 
 #include <map>
@@ -165,7 +167,9 @@ ATIRage::ATIRage(const std::string &dev_name, uint16_t dev_id) :
     insert_bits<uint32_t>(this->regs[ATI_GUI_STAT], 32, ATI_FIFO_CNT, ATI_FIFO_CNT_size);
     set_bit(regs[ATI_CRTC_GEN_CNTL], ATI_CRTC_DISPLAY_DIS); // because blank_on is true
 
-    this->draw_fb_is_dynamic = true;
+    this->vram_as_ram = std::getenv("DPPC_ATI_VRAM_MMIO") == nullptr;
+    // With VRAM mapped as RAM, writes are not seen; use shadow compare.
+    this->draw_fb_is_dynamic = !this->vram_as_ram;
 }
 
 HWComponent* ATIRage::set_property(const std::string &property, const std::string &value, int32_t unit_address) {
@@ -189,17 +193,81 @@ HWComponent* ATIRage::set_property(const std::string &property, const std::strin
 void ATIRage::change_one_bar(uint32_t &aperture, uint32_t aperture_size,
                              uint32_t aperture_new, int bar_num) {
     if (aperture != aperture_new) {
-        if (aperture)
-            this->host_instance->pci_unregister_mmio_region(aperture,
-                                                            aperture_size, this);
+        bool ram_path = bar_num == 0 && this->vram_as_ram;
+        if (aperture) {
+            if (ram_path)
+                this->unmap_vram_aperture();
+            else
+                this->host_instance->pci_unregister_mmio_region(aperture,
+                                                                aperture_size, this);
+        }
 
         aperture = aperture_new;
-        if (aperture)
-            this->host_instance->pci_register_mmio_region(aperture, aperture_size, this);
+        if (aperture) {
+            if (ram_path)
+                this->map_vram_aperture(aperture, aperture_size);
+            else
+                this->host_instance->pci_register_mmio_region(aperture, aperture_size, this);
+        }
 
         LOG_F(INFO, "%s: aperture[%d] set to 0x%08X", this->get_name_and_unit_address().c_str(),
               bar_num, aperture);
     }
+}
+
+void ATIRage::map_vram_aperture(uint32_t base, uint32_t size) {
+    MemCtrlBase *mem_ctrl = dynamic_cast<MemCtrlBase *>
+                           (gMachineObj->get_comp_by_type(HWCompType::MEM_CTRL));
+    const uint32_t page = 0x1000;
+    // RAM windows: LE framebuffer [0, ...) and BE framebuffer [BE_FB_OFFSET, ...),
+    // both page-aligned and never covering the register page below BE_FB_OFFSET.
+    uint32_t le_size = std::min(this->vram_size, (uint32_t)MM_REGS_1_OFF) & ~(page - 1);
+    uint32_t be_size = 0;
+    if (size > BE_FB_OFFSET)
+        be_size = std::min(this->vram_size, size - BE_FB_OFFSET) & ~(page - 1);
+
+    this->ap0_regions.clear();
+    auto add = [&](uint32_t off, uint32_t len, bool ram) {
+        if (!len)
+            return;
+        ApertureRegion r;
+        r.start  = base + off;
+        r.size   = len;
+        r.is_ram = ram;
+        if (ram)
+            r.entry = mem_ctrl->add_ram_region(r.start, len, this->vram_ptr.get(), this);
+        else
+            r.entry = mem_ctrl->add_mmio_region(r.start, len, this);
+        if (!r.entry)
+            LOG_F(ERROR, "%s: failed to map aperture 0 region 0x%08X+0x%X",
+                  this->get_name_and_unit_address().c_str(), r.start, len);
+        this->ap0_regions.push_back(r);
+    };
+    add(0, le_size, true);
+    add(le_size, BE_FB_OFFSET - le_size, false);
+    if (size > BE_FB_OFFSET) {
+        add(BE_FB_OFFSET, be_size, true);
+        add(BE_FB_OFFSET + be_size, size - BE_FB_OFFSET - be_size, false);
+    }
+    mmu_flush_all_tlbs();
+}
+
+void ATIRage::unmap_vram_aperture() {
+    MemCtrlBase *mem_ctrl = dynamic_cast<MemCtrlBase *>
+                           (gMachineObj->get_comp_by_type(HWCompType::MEM_CTRL));
+    for (auto &r : this->ap0_regions) {
+        if (!r.entry)
+            continue;
+        if (r.is_ram) {
+            // vram_ptr is owned here, so only drop the map entry.
+            if (mem_ctrl->remove_region(r.entry))
+                delete r.entry;
+        } else {
+            mem_ctrl->remove_mmio_region(r.start, r.size, this);
+        }
+    }
+    this->ap0_regions.clear();
+    mmu_flush_all_tlbs();
 }
 
 void ATIRage::notify_bar_change(int bar_num)
@@ -547,12 +615,35 @@ void ATIRage::write_reg(uint32_t reg_offset, uint32_t value, uint32_t size) {
         return;
     case ATI_GP_IO:
         new_value = value;
-        if (offset <= 1 && offset + size > 1) {
-            uint8_t gpio_levels = (new_value >> 8) & 0xFFU;
+        // The guest bit-bangs DDC open-drain style: it may change only the direction
+        // byte, so re-evaluate the pins on writes to either the level or direction byte,
+        // and keep the written output latch apart from the pin levels read back.
+        if (offset <= 1 && offset + size > 1)
+            this->gpio_latch = (new_value >> 8) & 0xFFU;
+        if ((offset <= 1 && offset + size > 1) || (offset <= 3 && offset + size > 3)) {
+            uint8_t gpio_levels = this->gpio_latch;
             gpio_levels = ((gpio_levels & 0x30) >> 3) | (gpio_levels & 1);
             uint8_t gpio_dirs = (new_value >> 24) & 0xFFU;
             gpio_dirs = ((gpio_dirs & 0x30) >> 3) | (gpio_dirs & 1);
-            gpio_levels = this->disp_id->read_monitor_sense(gpio_levels, gpio_dirs);
+            // The iMac wires DDC clock/data to GPIO 5/4, the reverse of the Apple sense
+            // line convention (sense 1 = clock, sense 2 = data) that DisplayID assumes.
+            if (this->ddc_swap < 0)
+                this->ddc_swap = this->get_path().find("GrackleBondi") != std::string::npos;
+            auto swap12 = [](uint8_t v) -> uint8_t { return (v & 1) | ((v & 2) << 1) | ((v & 4) >> 1); };
+            if (this->ddc_swap) {
+                gpio_levels = swap12(gpio_levels);
+                gpio_dirs   = swap12(gpio_dirs);
+            }
+            // Only clock the monitor's I2C state machine when the driven pins change;
+            // a repeated call would make it mistake its own ACK for a STOP condition.
+            uint16_t gpio_key = (gpio_dirs << 8) | gpio_levels;
+            if (gpio_key != this->gpio_last_key) {
+                this->gpio_last_key = gpio_key;
+                this->gpio_last_res = this->disp_id->read_monitor_sense(gpio_levels, gpio_dirs);
+            }
+            gpio_levels = this->gpio_last_res;
+            if (this->ddc_swap)
+                gpio_levels = swap12(gpio_levels);
             insert_bits<uint32_t>(new_value,
                                 ((gpio_levels & 6) << 3) | (gpio_levels & 1), 8, 8);
         }
@@ -714,6 +805,44 @@ void ATIRage::write_reg(uint32_t reg_offset, uint32_t value, uint32_t size) {
         insert_bits<uint32_t>(this->regs[ATI_PAT_CNTL], value >> 24, 0, 3);
         insert_bits<uint32_t>(this->regs[ATI_HOST_CNTL], value >> 28, 0, 2);
         break;
+    case ATI_DP_SET_GUI_ENGINE2: {
+        // One write that sets up the draw engine (3D RAGE LT PRO Register Reference, 0_BE).
+        // The Mac OS 9 ATI driver programs its fills and blits through it.
+        static const uint16_t dst_pitches[16] = { // SET_DST_PITCH, in pixels (0 = USR_DST_PITCH)
+            0, 320, 352, 384, 640, 800, 896, 512, 1024, 1152, 1280, 400, 832, 1600, 448, 2048
+        };
+        new_value = value;
+        this->regs[ATI_DP_MIX] = (value & 0xF) | (((value >> 4) & 0xF) << ATI_DP_FRGD_MIX);
+        this->regs[ATI_DP_SRC] = ((value >> 8) & 7) | (((value >> 11) & 7) << 8) |
+                                 (((value >> 14) & 3) << 16);
+        // DST_X_DIR, DST_Y_DIR; SRC_PATT_ROT_EN (with SRC_PATT_EN), FAST_FILL_EN, BLOCK_WRITE_EN;
+        // PAT_MONO_EN. The other trajectory bits are cleared.
+        this->regs[ATI_DST_CNTL]  = (value >> 16) & 3;
+        this->regs[ATI_SRC_CNTL]  = (bit_set(value, 19) ? 3 : 0) | (bit_set(value, 20) ? (1 << 12) : 0) |
+                                    (bit_set(value, 21) ? (1 << ATI_SRC_BLOCK_WRITE_EN) : 0);
+        this->regs[ATI_PAT_CNTL]  = bit_set(value, 18) ? 1 : 0;
+        this->regs[ATI_HOST_CNTL] = 0;
+        if (bit_set(value, 22))
+            this->regs[ATI_DP_WRITE_MSK] = 0xFFFFFFFFU;
+        uint32_t pix_width = (value >> 23) & 7;
+        // host pixel width and byte/pixel order are reset
+        this->regs[ATI_DP_PIX_WIDTH] = pix_width | (bit_set(value, 26) ? (pix_width << 8) : 0);
+        uint32_t pitch = dst_pitches[(value >> 27) & 0xF] / 8;
+        if (!pitch)
+            pitch = this->regs[ATI_USR_DST_PITCH];
+        insert_bits<uint32_t>(this->regs[ATI_DST_OFF_PITCH], pitch, ATI_DST_PITCH, ATI_DST_PITCH_size);
+        this->regs[ATI_SRC_OFF_PITCH] = bit_set(value, 31) ? this->regs[ATI_DST_OFF_PITCH] : 0;
+        this->regs[ATI_DST_Y_X] = this->regs[ATI_DST_Y] = this->regs[ATI_DST_X] = 0;
+        this->regs[ATI_DST_HEIGHT_WIDTH] = this->regs[ATI_DST_HEIGHT] = this->regs[ATI_DST_WIDTH] = 0;
+        this->regs[ATI_SRC_Y_X] = this->regs[ATI_SRC_Y] = this->regs[ATI_SRC_X] = 0;
+        this->regs[ATI_CLR_CMP_CNTL] = 0;
+        break;
+    }
+    case ATI_DP_SET_GUI_ENGINE:
+        new_value = value;
+        LOG_F(WARNING, "%s: DP_SET_GUI_ENGINE not implemented, value=0x%08X",
+              this->name.c_str(), value);
+        break;
     case ATI_DST_WIDTH:
     case ATI_DST_HEIGHT_WIDTH:
     case ATI_DST_X_WIDTH:
@@ -780,6 +909,13 @@ bool ATIRage::pci_io_write(uint32_t offset, uint32_t value, uint32_t size) {
 
 uint32_t ATIRage::read(uint32_t rgn_start, uint32_t offset, int size)
 {
+    // Aperture 0 may be split into several map entries (VRAM-as-RAM mode);
+    // make offsets relative to the aperture base again.
+    if (this->aperture_base[0] && rgn_start > this->aperture_base[0] &&
+        rgn_start - this->aperture_base[0] < this->aperture_size[0]) {
+        offset   += rgn_start - this->aperture_base[0];
+        rgn_start = this->aperture_base[0];
+    }
     if (rgn_start == this->aperture_base[0] && offset < this->aperture_size[0]) {
         if (offset < this->framebuffer_size) { // little-endian VRAM region
             return read_mem(&this->vram_ptr[offset], size);
@@ -835,6 +971,13 @@ uint32_t ATIRage::read(uint32_t rgn_start, uint32_t offset, int size)
 
 void ATIRage::write(uint32_t rgn_start, uint32_t offset, uint32_t value, int size)
 {
+    // Aperture 0 may be split into several map entries (VRAM-as-RAM mode);
+    // make offsets relative to the aperture base again.
+    if (this->aperture_base[0] && rgn_start > this->aperture_base[0] &&
+        rgn_start - this->aperture_base[0] < this->aperture_size[0]) {
+        offset   += rgn_start - this->aperture_base[0];
+        rgn_start = this->aperture_base[0];
+    }
     if (rgn_start == this->aperture_base[0] && offset < this->aperture_size[0]) {
         if (offset < this->framebuffer_size) { // little-endian VRAM region
             draw_fb = true;
@@ -1269,6 +1412,10 @@ void ATIRage::draw_rect(uint32_t width, uint32_t height) {
                mono_src == ATI_DP_MONO_SRC_ALWAYS_1) {
         this->blit_rect(width, height);
         this->finish_rect(width, height);
+    } else if (frgd_src == ATI_DP_COLOR_SRC_SCALER &&
+               mono_src == ATI_DP_MONO_SRC_ALWAYS_1) {
+        this->scale_rect(width, height);
+        this->finish_rect(width, height);
     } else {
         LOG_F(WARNING, "%s: unimplemented rectangle draw op, DP_SRC=0x%08X, DP_MIX=0x%08X, "
               "DP_PIX_WIDTH=0x%08X, SRC_CNTL=0x%08X", this->name.c_str(),
@@ -1431,8 +1578,15 @@ void ATIRage::start_host_rect(uint32_t dst_width, uint32_t dst_height) {
     uint8_t dst_pix_fmt = extract_bits<uint32_t>(this->regs[ATI_DP_PIX_WIDTH], ATI_DP_DST_PIX_WIDTH,
                                                  ATI_DP_DST_PIX_WIDTH_size);
 
-    if (frgd_mix != ATI_DP_MIX_SRC || host_pix_fmt != ATI_PIX_FMT_8BPP ||
-        dst_pix_fmt != ATI_PIX_FMT_8BPP || this->regs[ATI_CLR_CMP_CNTL]) {
+    // Host pixels are copied as they come (same format as the destination): Mac OS 9 draws
+    // menus and icons this way in thousands and millions of colours.
+    uint32_t bpp = dst_pix_fmt == ATI_PIX_FMT_8BPP ? 1 :
+                   dst_pix_fmt == ATI_PIX_FMT_RGB555 || dst_pix_fmt == ATI_PIX_FMT_RGB565 ? 2 :
+                   dst_pix_fmt == ATI_PIX_FMT_ARGB8888 ? 4 : 0;
+    bool x_forward = bit_set(this->regs[ATI_DST_CNTL], ATI_DST_X_DIR);
+
+    if (frgd_mix != ATI_DP_MIX_SRC || host_pix_fmt != dst_pix_fmt || !bpp ||
+        (bpp > 1 && !x_forward) || this->regs[ATI_CLR_CMP_CNTL]) {
         LOG_F(WARNING, "%s: unsupported color host rectangle, DP_MIX=0x%08X, "
               "DP_PIX_WIDTH=0x%08X, CLR_CMP_CNTL=0x%08X", this->name.c_str(),
               this->regs[ATI_DP_MIX], this->regs[ATI_DP_PIX_WIDTH],
@@ -1444,6 +1598,8 @@ void ATIRage::start_host_rect(uint32_t dst_width, uint32_t dst_height) {
     this->host_dst_height  = dst_height;
     this->host_dst_col     = 0;
     this->host_dst_row     = 0;
+    this->host_bpp         = bpp;
+    this->host_pix_byte    = 0;
     this->host_data_active = true;
 }
 
@@ -1468,6 +1624,7 @@ void ATIRage::write_host_data(uint32_t value, uint32_t size) {
     int x_inc          = bit_set(this->regs[ATI_DST_CNTL], ATI_DST_X_DIR) ? 1 : -1;
     int y_inc          = bit_set(this->regs[ATI_DST_CNTL], ATI_DST_Y_DIR) ? 1 : -1;
     uint8_t write_mask = this->regs[ATI_DP_WRITE_MSK];
+    int bpp            = int(this->host_bpp);
 
     for (uint32_t byte = 0; byte < size && this->host_data_active; byte++) {
         int shift     = x_inc > 0 ? int(byte) * 8 : int(size - byte - 1) * 8;
@@ -1476,10 +1633,18 @@ void ATIRage::write_host_data(uint32_t value, uint32_t size) {
         int y         = dst_y + int(this->host_dst_row) * y_inc;
 
         if (x >= sc_left && x <= sc_right && y >= sc_top && y <= sc_bottom) {
-            uint8_t* dst  = &this->vram_ptr[dst_offs + y * dst_pitch + x];
-            *dst          = (*dst & ~write_mask) | (pixel & write_mask);
+            if (bpp == 1) {
+                uint8_t* dst = &this->vram_ptr[dst_offs + y * dst_pitch + x];
+                *dst         = (*dst & ~write_mask) | (pixel & write_mask);
+            } else { // the pixel's bytes arrive in framebuffer order
+                this->vram_ptr[dst_offs + (y * dst_pitch + x) * bpp + int(this->host_pix_byte)] = pixel;
+            }
             this->draw_fb = true;
         }
+
+        if (++this->host_pix_byte < this->host_bpp)
+            continue;
+        this->host_pix_byte = 0;
 
         if (++this->host_dst_col >= this->host_dst_width) {
             this->host_dst_col = 0;
@@ -1489,6 +1654,165 @@ void ATIRage::write_host_data(uint32_t value, uint32_t size) {
             }
         }
     }
+}
+
+// Front-end scaler: stretch a source image in VRAM (RGB or packed YUV 4:2:2)
+// onto the destination rectangle. Mac OS X's QuickTime uses it to draw video
+// frames. Nearest-neighbour sampling; the hardware's filtering and dithering
+// options are not emulated.
+void ATIRage::scale_rect(uint32_t dst_width, uint32_t dst_height) {
+    uint8_t frgd_mix = extract_bits<uint32_t>(this->regs[ATI_DP_MIX], ATI_DP_FRGD_MIX,
+                                              ATI_DP_FRGD_MIX_size);
+    uint8_t dst_pix_fmt = extract_bits<uint32_t>(this->regs[ATI_DP_PIX_WIDTH], ATI_DP_DST_PIX_WIDTH,
+                                                 ATI_DP_DST_PIX_WIDTH_size);
+    uint8_t src_pix_fmt = extract_bits<uint32_t>(this->regs[ATI_DP_PIX_WIDTH], DP_SCALE_PIX_WIDTH,
+                                                 DP_SCALE_PIX_WIDTH_size);
+    uint8_t scale_fcn = (this->regs[ATI_SCALE_3D_CNTL] >> 6) & 3;
+
+    int dst_bpp = dst_pix_fmt == ATI_PIX_FMT_RGB555 || dst_pix_fmt == ATI_PIX_FMT_RGB565 ? 2 :
+                  dst_pix_fmt == ATI_PIX_FMT_ARGB8888 ? 4 : 0;
+    int src_bpp;
+    switch (src_pix_fmt) {
+    case ATI_PIX_FMT_RGB555:
+    case ATI_PIX_FMT_RGB565:
+    case ATI_PIX_FMT_VYUY422:
+    case ATI_PIX_FMT_YVYU422:
+        src_bpp = 2;
+        break;
+    case ATI_PIX_FMT_ARGB8888:
+        src_bpp = 4;
+        break;
+    default:
+        src_bpp = 0;
+        break;
+    }
+
+    int x_dir = bit_set(this->regs[ATI_DST_CNTL], ATI_DST_X_DIR) ? 1 : -1;
+    int y_dir = bit_set(this->regs[ATI_DST_CNTL], ATI_DST_Y_DIR) ? 1 : -1;
+
+    uint32_t src_width  = this->regs[ATI_SCALE_WIDTH] & 0x7FF;
+    uint32_t src_height = this->regs[ATI_SCALE_HEIGHT] & 0x7FF;
+    uint32_t src_offs   = this->regs[ATI_SCALE_OFF] & 0xFFFFF8;
+    uint32_t src_pitch  = (this->regs[ATI_SCALE_PITCH] & 0x7FF) * src_bpp; // bytes
+    uint32_t x_step     = this->regs[ATI_SCALE_X_INC] & 0xFFFFFF; // 8.16 source pixels per
+    uint32_t y_step     = this->regs[ATI_SCALE_Y_INC] & 0xFFFFFF; // destination pixel
+
+    uint32_t dp_write_mask = this->regs[ATI_DP_WRITE_MSK];
+    uint32_t pixel_mask    = dst_bpp == 4 ? 0xFFFFFFFFU : 0xFFFFU;
+
+    if (frgd_mix != ATI_DP_MIX_SRC || scale_fcn != 1 || !dst_bpp || !src_bpp ||
+        x_dir < 0 || y_dir < 0 || !src_width || !src_height || !src_pitch ||
+        this->regs[ATI_CLR_CMP_CNTL] || (dp_write_mask & pixel_mask) != pixel_mask ||
+        uint64_t(src_offs) + uint64_t(src_height - 1) * src_pitch + src_width * src_bpp >
+            this->vram_size) {
+        LOG_F(WARNING, "%s: unsupported scaler blit, DP_MIX=0x%08X, DP_PIX_WIDTH=0x%08X, "
+              "DST_CNTL=0x%08X, SCALE_3D_CNTL=0x%08X, SCALE_OFF=0x%08X, SCALE_PITCH=0x%X, "
+              "SCALE_WIDTH=%u, SCALE_HEIGHT=%u, CLR_CMP_CNTL=0x%08X", this->name.c_str(),
+              this->regs[ATI_DP_MIX], this->regs[ATI_DP_PIX_WIDTH], this->regs[ATI_DST_CNTL],
+              this->regs[ATI_SCALE_3D_CNTL], this->regs[ATI_SCALE_OFF],
+              this->regs[ATI_SCALE_PITCH], src_width, src_height, this->regs[ATI_CLR_CMP_CNTL]);
+        return;
+    }
+
+    int dst_offs = extract_bits<uint32_t>(
+                       this->regs[ATI_DST_OFF_PITCH], ATI_DST_OFFSET, ATI_DST_OFFSET_size) *
+        8;
+    int dst_pitch = extract_bits<uint32_t>(
+                        this->regs[ATI_DST_OFF_PITCH], ATI_DST_PITCH, ATI_DST_PITCH_size) *
+        8 * dst_bpp;
+    int dst_x = mach64_extract_signed(this->regs[ATI_DST_X], ATI_DST_X_pos, ATI_DST_X_size);
+    int dst_y = mach64_extract_signed(this->regs[ATI_DST_Y], ATI_DST_Y_pos, ATI_DST_Y_size);
+
+    int sc_left = mach64_extract_signed(this->regs[ATI_SC_LEFT], ATI_SC_LEFT_pos, ATI_SC_LEFT_size);
+    int sc_right = mach64_extract_signed(
+        this->regs[ATI_SC_RIGHT], ATI_SC_RIGHT_pos, ATI_SC_RIGHT_size);
+    int sc_top    = mach64_extract_signed(this->regs[ATI_SC_TOP], ATI_SC_TOP_pos, ATI_SC_TOP_size);
+    int sc_bottom = mach64_extract_signed(
+        this->regs[ATI_SC_BOTTOM], ATI_SC_BOTTOM_pos, ATI_SC_BOTTOM_size);
+
+    int x_skip, y_skip;
+    if (!mach64_clip_axis(dst_x, 1, dst_width, sc_left, sc_right, x_skip, dst_width) ||
+        !mach64_clip_axis(dst_y, 1, dst_height, sc_top, sc_bottom, y_skip, dst_height)) {
+        return;
+    }
+    dst_x += x_skip;
+    dst_y += y_skip;
+    if (dst_x < 0 || dst_y < 0 ||
+        uint64_t(dst_offs) + uint64_t(dst_y + dst_height - 1) * dst_pitch +
+            uint64_t(dst_x + dst_width) * dst_bpp > this->vram_size) {
+        return;
+    }
+
+    auto clamp8 = [](int v) -> uint32_t { return v < 0 ? 0 : v > 255 ? 255 : v; };
+
+    for (uint32_t y = 0; y < dst_height; y++) {
+        uint32_t sy = uint32_t((uint64_t(y_skip + y) * y_step) >> 16);
+        if (sy >= src_height)
+            sy = src_height - 1;
+        const uint8_t* src_row = &this->vram_ptr[src_offs + sy * src_pitch];
+        uint8_t* dst_row = &this->vram_ptr[dst_offs + (dst_y + int(y)) * dst_pitch + dst_x * dst_bpp];
+
+        for (uint32_t x = 0; x < dst_width; x++) {
+            uint32_t sx = uint32_t((uint64_t(x_skip + x) * x_step) >> 16);
+            if (sx >= src_width)
+                sx = src_width - 1;
+
+            uint32_t r, g, b;
+            switch (src_pix_fmt) {
+            case ATI_PIX_FMT_VYUY422:
+            case ATI_PIX_FMT_YVYU422: {
+                // two pixels share one chroma pair: U Y0 V Y1 (VYUY) or Y0 U Y1 V (YVYU)
+                const uint8_t* p = src_row + (sx & ~1U) * 2;
+                int luma, cb, cr;
+                if (src_pix_fmt == ATI_PIX_FMT_VYUY422) {
+                    cb = p[0]; cr = p[2]; luma = p[1 + (sx & 1) * 2];
+                } else {
+                    cb = p[1]; cr = p[3]; luma = p[(sx & 1) * 2];
+                }
+                // ITU-R BT.601, video range
+                int c = (luma - 16) * 298 + 128;
+                cb -= 128; cr -= 128;
+                r = clamp8((c + 409 * cr) >> 8);
+                g = clamp8((c - 100 * cb - 208 * cr) >> 8);
+                b = clamp8((c + 516 * cb) >> 8);
+                break;
+            }
+            case ATI_PIX_FMT_RGB555: {
+                uint32_t v = READ_WORD_BE_A(src_row + sx * 2);
+                r = ((v >> 10) & 0x1F) * 255 / 31;
+                g = ((v >> 5) & 0x1F) * 255 / 31;
+                b = (v & 0x1F) * 255 / 31;
+                break;
+            }
+            case ATI_PIX_FMT_RGB565: {
+                uint32_t v = READ_WORD_LE_A(src_row + sx * 2);
+                r = ((v >> 11) & 0x1F) * 255 / 31;
+                g = ((v >> 5) & 0x3F) * 255 / 63;
+                b = (v & 0x1F) * 255 / 31;
+                break;
+            }
+            default: { // ATI_PIX_FMT_ARGB8888
+                const uint8_t* p = src_row + sx * 4;
+                r = p[1]; g = p[2]; b = p[3];
+                break;
+            }
+            }
+
+            switch (dst_pix_fmt) {
+            case ATI_PIX_FMT_RGB555:
+                WRITE_WORD_BE_A(dst_row + x * 2, ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+                break;
+            case ATI_PIX_FMT_RGB565:
+                WRITE_WORD_LE_A(dst_row + x * 2, ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                break;
+            default: // ATI_PIX_FMT_ARGB8888
+                WRITE_DWORD_BE_A(dst_row + x * 4, (r << 16) | (g << 8) | b);
+                break;
+            }
+        }
+    }
+
+    this->draw_fb = true;
 }
 
 void ATIRage::blit_rect(uint32_t dst_width, uint32_t dst_height) {

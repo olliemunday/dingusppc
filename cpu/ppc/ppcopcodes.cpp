@@ -1284,10 +1284,21 @@ void dppc_interpreter::ppc_mtspr(uint32_t opcode) {
         }
         break;
     case SPR::HID0:
+        if (val & 0x00000800U) // ICFI: instruction cache flash invalidate
+            blk_invalidate_all();
         ppc_state.spr[ref_spr] = val;
         if (is_601) {
             ppc_change_endian((val & 0x10000000) != 0);
         }
+        break;
+    case SPR::MSSCR0:
+        // DL1HWF (L1 data cache hardware flush) completes instantly.
+        ppc_state.spr[ref_spr] = val & ~0x00800000U;
+        break;
+    case SPR::L2CR:
+        // L2I (global invalidate) and L2HWF (hardware flush) complete
+        // instantly; L2IP (invalidate in progress) always reads 0.
+        ppc_state.spr[ref_spr] = val & ~(0x00200000U | 0x00000800U | 0x00000001U);
         break;
     case SPR::THRM1:
     case SPR::THRM2: {
@@ -1408,6 +1419,12 @@ void dppc_interpreter::ppc_b(uint32_t opcode) {
     if (l)
         ppc_state.spr[SPR::LR] = uint32_t(ppc_state.pc + 4);
 
+    // Calls to recognised library routines may be executed natively (ppchle.cpp).
+    if (l) {
+        if (hle_call(ppc_next_instruction_address)) [[unlikely]]
+            ppc_next_instruction_address = uint32_t(ppc_state.pc + 4);
+    }
+
     exec_flags = EXEF_BRANCH;
 }
 
@@ -1471,13 +1488,17 @@ void dppc_interpreter::ppc_bcctr(uint32_t opcode) {
     ctr_ok = (br_bo & 0x04) | ((new_ctr != 0) == !(br_bo & 0x02));
     cnd_ok = (br_bo & 0x10) | (!(ppc_state.cr & (0x80000000UL >> br_bi)) == !(br_bo & 0x08));
 
+    if (l)
+        ppc_state.spr[SPR::LR] = ppc_state.pc + 4;
+
     if (ctr_ok && cnd_ok) {
         ppc_next_instruction_address = (ctr & ~3UL);
         exec_flags = EXEF_BRANCH;
+        // Calls through CTR (bctrl, and the bctr that ends a PIC stub)
+        // may also hit a recognised routine; it returns to LR.
+        if (hle_call(ppc_next_instruction_address)) [[unlikely]]
+            ppc_next_instruction_address = ppc_state.spr[SPR::LR];
     }
-
-    if (l)
-        ppc_state.spr[SPR::LR] = ppc_state.pc + 4;
 }
 
 template void dppc_interpreter::ppc_bcctr<LK0, NOT601>(uint32_t opcode);
@@ -1780,7 +1801,13 @@ void dppc_interpreter::ppc_sync(uint32_t opcode) {
 }
 
 void dppc_interpreter::ppc_icbi(uint32_t opcode) {
-    /* placeholder */
+    // Invalidate pre-decoded instruction blocks (ppcexec.cpp). icbi also
+    // ends a block, so a block never runs past its own invalidation.
+    ppc_grab_regsab(opcode);
+    blk_invalidate_ea(ppc_result_b + (reg_a ? ppc_result_a : 0));
+#ifdef BLK_STATS
+    extern uint64_t st_icbi; st_icbi++;
+#endif
 }
 
 void dppc_interpreter::ppc_dcbf(uint32_t opcode) {

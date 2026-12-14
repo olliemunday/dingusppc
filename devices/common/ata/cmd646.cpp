@@ -119,10 +119,14 @@ bool CmdIdeCtrl::pci_io_read(uint32_t offset, uint32_t size, uint32_t* res) {
         return false;
     }
 
+    if (getenv("DPPC_CMDLOG") && (offset & 7) != 0)
+        LOG_F(INFO, "%s: io read  @%x.%d = %x", this->name.c_str(), offset, size, *res);
     return true;
 }
 
 bool CmdIdeCtrl::pci_io_write(uint32_t offset, uint32_t value, uint32_t size) {
+    if (getenv("DPPC_CMDLOG") && (offset & 7) != 0)
+        LOG_F(INFO, "%s: io write @%x.%d = %x", this->name.c_str(), offset, size, value);
     if ((offset & ~7) == this->io_bases[0]) {
         this->ch0->write(offset & 7, value, size);
     } else if ((offset & ~7) == this->io_bases[2]) {
@@ -200,6 +204,12 @@ void CmdIdeCtrl::write_bus_master_reg(const uint8_t reg_offset, const uint8_t va
             this->mrdmode &= ~BM_CH0_INT;
         if (val & BM_CH1_INT)
             this->mrdmode &= ~BM_CH1_INT;
+        // The interrupt status bits track the INTRQ lines: write-1-to-clear
+        // cannot drop a status bit while the drive still asserts INTRQ.
+        if (this->intrq_level[0])
+            this->mrdmode |= BM_CH0_INT;
+        if (this->intrq_level[1])
+            this->mrdmode |= BM_CH1_INT;
         this->mrdmode = (this->mrdmode & ~(BM_BLOCK_CH0_INT | BM_BLOCK_CH1_INT)) |
                         (val & (BM_BLOCK_CH0_INT | BM_BLOCK_CH1_INT));
         LOG_F(INFO, "%s: MRDMODE set to 0x%X", this->name.c_str(), val);
@@ -219,6 +229,8 @@ void CmdIdeCtrl::write_bus_master_reg(const uint8_t reg_offset, const uint8_t va
 
 void CmdIdeCtrl::update_irq(const int ch_num, const uint8_t irq_level) {
     bool forward_irq = !(this->mrdmode & (ch_num ? BM_BLOCK_CH1_INT : BM_BLOCK_CH0_INT));
+
+    this->intrq_level[ch_num] = irq_level;
 
     if (irq_level)
         this->mrdmode |= ch_num ? BM_CH1_INT : BM_CH0_INT;

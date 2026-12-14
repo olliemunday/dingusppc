@@ -157,8 +157,11 @@ private:
     std::function<uint64_t()>   get_time_now;
     std::function<void()>       notify_timer_changes;
 
-    // FIXME: Do we need this? It gets written in main thread and read in audio thread.
-    bool cb_active = false; // true if a timer callback is executing
+    // True while the current thread is executing a timer callback. Timers
+    // are also added from other threads (the host audio thread re-arms
+    // DBDMA interpreter timers via pull_data), so this must be per thread:
+    // those adds must still notify the interpreter.
+    static thread_local bool cb_active;
 };
 
 #endif // TIMER_MANAGER_H

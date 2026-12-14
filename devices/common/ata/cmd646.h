@@ -102,6 +102,7 @@ private:
     uint8_t     data_rw_time_1    = 0x00; // data read/write time for drive 1
 
     uint8_t     mrdmode = 0;
+    uint8_t     intrq_level[2] = {};
     uint8_t     udma_time_cr = 0;
 };
 

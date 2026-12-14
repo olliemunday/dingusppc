@@ -134,6 +134,18 @@ public:
     bool handled = false;
 };
 
+/** The host pressed the drive's eject button, or pushed its open tray (asks it to close). */
+enum class CdromTrayAction {
+    EJECT_BUTTON,   // open the tray (ejecting any disc), or close it if it is open
+    CLOSE,          // close the tray if it is open
+};
+
+class CdromTrayEvent {
+public:
+    CdromTrayAction action = CdromTrayAction::EJECT_BUTTON;
+    bool handled = false;
+};
+
 class EventManager {
 public:
     static EventManager* get_instance() {
@@ -149,6 +161,9 @@ public:
     void list_keyboard_keys();
     void post_cdrom_event(CdromImageEvent& event) {
         _cdrom_signal.emit(event);
+    }
+    void post_cdrom_tray_event(CdromTrayEvent& event) {
+        _cdrom_tray_signal.emit(event);
     }
 
     template <typename T>
@@ -177,6 +192,11 @@ public:
     }
 
     template <typename T>
+    void add_cdrom_tray_handler(T* inst, void (T::*func)(CdromTrayEvent&)) {
+        _cdrom_tray_signal.connect_method(inst, func);
+    }
+
+    template <typename T>
     void add_post_handler(T *inst, void (T::*func)()) {
         _post_signal.connect_method(inst, func);
     }
@@ -187,6 +207,7 @@ public:
         _keyboard_signal.disconnect_all();
         _gamepad_signal.disconnect_all();
         _cdrom_signal.disconnect_all();
+        _cdrom_tray_signal.disconnect_all();
         _post_signal.disconnect_all();
     }
 
@@ -207,6 +228,7 @@ private:
     CoreSignal<const KeyboardEvent&>   _keyboard_signal;
     CoreSignal<const GamepadEvent&>    _gamepad_signal;
     CoreSignal<CdromImageEvent&>       _cdrom_signal;
+    CoreSignal<CdromTrayEvent&>        _cdrom_tray_signal;
     CoreSignal<>                       _post_signal;
 
     uint64_t    events_captured = 0;

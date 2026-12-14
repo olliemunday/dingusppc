@@ -912,10 +912,13 @@ find_member(std::string name, const std::vector<std::string> names, bool ignore_
     return (it != std::end(names)) ? (it - std::begin(names)) : (-1);
 }
 
-CLI11_MODULE_INLINE const std::string &escapedChars("\b\t\n\f\r\"\\");
-CLI11_MODULE_INLINE const std::string &escapedCharsCode("btnfr\"\\");
-CLI11_MODULE_INLINE const std::string &bracketChars("\"'`[(<{");
-CLI11_MODULE_INLINE const std::string &matchBracketChars("\"'`])>}");
+// DingusPPC wasm: plain objects, not references bound to temporaries. Clang registers a
+// lifetime-extended temporary's ~basic_string (which returns `this` on wasm) with __cxa_atexit
+// directly, so the exit handlers trapped with "function signature mismatch" when the VM shut down.
+CLI11_MODULE_INLINE const std::string escapedChars("\b\t\n\f\r\"\\");
+CLI11_MODULE_INLINE const std::string escapedCharsCode("btnfr\"\\");
+CLI11_MODULE_INLINE const std::string bracketChars("\"'`[(<{");
+CLI11_MODULE_INLINE const std::string matchBracketChars("\"'`])>}");
 
 CLI11_INLINE bool has_escapable_character(const std::string &str) {
     return (str.find_first_of(escapedChars) != std::string::npos);

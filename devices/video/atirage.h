@@ -88,6 +88,8 @@ protected:
 private:
     void change_one_bar(uint32_t &aperture, uint32_t aperture_size,
                         uint32_t aperture_new, int bar_num);
+    void map_vram_aperture(uint32_t base, uint32_t size);
+    void unmap_vram_aperture();
     void update_interrupt();
 
     void begin_drawing(uint32_t initiator, uint32_t value);
@@ -95,6 +97,7 @@ private:
     void finish_rect(uint32_t width, uint32_t height);
     void fill_rect(uint32_t dst_width, uint32_t dst_height, uint32_t color);
     void blit_rect(uint32_t dst_width, uint32_t dst_height);
+    void scale_rect(uint32_t dst_width, uint32_t dst_height);
     void start_host_rect(uint32_t dst_width, uint32_t dst_height);
     void write_host_data(uint32_t value, uint32_t size);
 
@@ -109,11 +112,25 @@ private:
     uint32_t    host_dst_height  = 0;
     uint32_t    host_dst_col     = 0;
     uint32_t    host_dst_row     = 0;
+    uint32_t    host_bpp         = 1; // bytes per pixel of the host data rectangle
+    uint32_t    host_pix_byte    = 0; // bytes of the current pixel received so far
 
     // Video RAM variables
     std::unique_ptr<uint8_t[]>  vram_ptr;
     uint32_t    vram_size;
     uint32_t    framebuffer_size;
+
+    // Aperture 0 with VRAM mapped as guest RAM (fast path): the LE and BE
+    // framebuffer windows point straight at vram_ptr, only the register page
+    // in between stays MMIO. Change detection then falls back to videoctrl's
+    // shadow compare since VRAM writes no longer trap.
+    bool        vram_as_ram = true;
+    struct ApertureRegion {
+        uint32_t start = 0, size = 0;
+        bool     is_ram = false;
+        AddressMapEntry* entry = nullptr;
+    };
+    std::vector<ApertureRegion> ap0_regions;
 
     // config 0x40
     uint8_t     user_cfg = 8;
@@ -127,6 +144,10 @@ private:
     uint32_t aperture_flag[3] = { 0, 1, 0 };
 
     DisplayID*  disp_id = nullptr;
+    uint8_t gpio_latch = 0; // GP_IO output latch (bits 8-15 as written)
+    int8_t  ddc_swap = -1;  // 1: DDC clock/data on swapped GPIO pins (iMac)
+    uint16_t gpio_last_key = 0xFFFF; // last (dirs, levels) passed to the display
+    uint8_t gpio_last_res = 7;
 
     // DAC interface state
     uint8_t     dac_wr_index = 0;  // current DAC color index for writing

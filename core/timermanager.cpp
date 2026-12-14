@@ -30,21 +30,38 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 TimerManager* TimerManager::timer_manager;
 
+thread_local bool TimerManager::cb_active = false;
+
+// Thread safety: timers are added and canceled from the interpreter thread
+// and also from the host audio thread (DmaOutChannel::pull_data re-arms the
+// DBDMA interpreter timer). Every update of a timer's queue membership and
+// its active/timeout fields therefore happens under the queue mutex, and a
+// timer is always removed from the heap before its key (timeout_ns) is
+// rewritten. Before this, a re-add racing process_timers could leave a
+// timer queued twice with a modified key, corrupting the heap so that an
+// earlier timer (e.g. the Cuda shift-register interrupt) sat below a later
+// one and never fired: the ROM then hung polling the VIA IFR.
 void TimerManager::add_absolute_timer(TimerInfo &ti, uint64_t timeout_ns, uint64_t interval, timer_cb cb)
 {
-    if (ti.active)
-        LOG_F(ERROR, "Timer %p is already active; cancel it before rescheduling", (void*)&ti);
+    {
+        std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
+        if (ti.active)
+            LOG_F(ERROR, "Timer %p is already active; cancel it before rescheduling", (void*)&ti);
 
-    ti.timeout_ns  = timeout_ns;
-    ti.interval_ns = interval;
-    ti.active      = true;
-    ti.cb          = cb;
+        // never modify the key of a queued timer
+        this->timer_queue.remove_by_id(&ti);
 
-    // add new timer to the timer queue
-    this->timer_queue.push(&ti);
+        ti.timeout_ns  = timeout_ns;
+        ti.interval_ns = interval;
+        ti.active      = true;
+        ti.cb          = cb;
+
+        // add new timer to the timer queue
+        this->timer_queue.push(&ti);
+    }
 
     // notify listeners about changes in the timer queue
-    if (!this->cb_active) {
+    if (!cb_active) {
         this->notify_timer_changes();
     }
 }
@@ -71,71 +88,64 @@ void TimerManager::add_cyclic_timer(TimerInfo &ti, uint64_t interval, timer_cb c
 
 void TimerManager::cancel_timer(TimerInfo &ti)
 {
-    this->timer_queue.remove_by_id(&ti);
-    ti.active = false;
-    if (!this->cb_active) {
+    {
+        std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
+        this->timer_queue.remove_by_id(&ti);
+        ti.active = false;
+    }
+    if (!cb_active) {
         this->notify_timer_changes();
     }
 }
 
 uint64_t TimerManager::process_timers()
 {
-    TimerInfo *cur_timer;
     uint64_t time_now = get_time_now();
 
-{ // mtx scope
-    std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
-    if (this->timer_queue.empty()) {
-        return 0ULL;
-    }
+    while (true) {
+        timer_cb cb;
+        uint64_t timeout_ns;
 
-    // scan for expired timers
-    cur_timer = this->timer_queue.top();
-} // ] mtx scope
-    while (cur_timer->timeout_ns <= time_now) {
-        this->timer_queue.remove_by_id(cur_timer);
-        uint64_t timeout_ns = cur_timer->timeout_ns;
-        timer_cb cb = cur_timer->cb;
-
-        // re-arm cyclic timers
-        if (cur_timer->interval_ns) {
+        { // [ mtx scope: pick, dequeue and re-arm atomically
             std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
-            uint64_t timeout_ns_new = timeout_ns + cur_timer->interval_ns;
-            if (timeout_ns_new <= time_now) {
-                // Skip missed periods without changing the timer's phase.
-                // Rebasing deadlines on time_now would align timers that
-                // have the same period.
-                const uint64_t periods_to_skip =
-                    ((time_now - timeout_ns_new) / cur_timer->interval_ns) + 1;
-                timeout_ns_new += periods_to_skip * cur_timer->interval_ns;
+            if (this->timer_queue.empty()) {
+                return 0ULL;
             }
-            cur_timer->timeout_ns = timeout_ns_new;
-            this->timer_queue.push(cur_timer);
-        } else {
-            // One-shot callbacks may immediately reuse their TimerInfo.
-            cur_timer->active = false;
-        }
+            TimerInfo *cur_timer = this->timer_queue.top();
+            if (cur_timer->timeout_ns > time_now) {
+                // return next timer's expiry
+                return cur_timer->timeout_ns;
+            }
 
-        this->cb_active = true;
+            this->timer_queue.pop();
+            timeout_ns = cur_timer->timeout_ns;
+            cb = cur_timer->cb;
 
-        // invoke timer callback
+            // re-arm cyclic timers
+            if (cur_timer->interval_ns) {
+                uint64_t timeout_ns_new = timeout_ns + cur_timer->interval_ns;
+                if (timeout_ns_new <= time_now) {
+                    // Skip missed periods without changing the timer's phase.
+                    // Rebasing deadlines on time_now would align timers that
+                    // have the same period.
+                    const uint64_t periods_to_skip =
+                        ((time_now - timeout_ns_new) / cur_timer->interval_ns) + 1;
+                    timeout_ns_new += periods_to_skip * cur_timer->interval_ns;
+                }
+                cur_timer->timeout_ns = timeout_ns_new;
+                this->timer_queue.push(cur_timer);
+            } else {
+                // One-shot callbacks may immediately reuse their TimerInfo.
+                cur_timer->active = false;
+            }
+        } // ] mtx scope
+
+        // Invoke the callback outside the lock: callbacks take device
+        // mutexes that other threads hold while adding timers.
+        cb_active = true;
         cb(time_now, timeout_ns);
-
-        this->cb_active = false;
-
-        // process next timer
-{ // [ mtx scope
-        std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
-        if (this->timer_queue.empty()) {
-            return 0ULL;
-        }
-
-        cur_timer = this->timer_queue.top();
-} // ] mtx scope
+        cb_active = false;
     }
-
-    // return next timer's expiry
-    return cur_timer->timeout_ns;
 }
 
 uint64_t TimerManager::get_next_timeout_ns()
@@ -149,6 +159,7 @@ uint64_t TimerManager::get_next_timeout_ns()
 
 void TimerManager::cancel_all_timers()
 {
+    std::lock_guard<std::recursive_mutex> lk(this->timer_queue.get_mtx());
     TimerInfo *cur_timer;
     while (!this->timer_queue.empty()) {
         cur_timer = this->timer_queue.top();

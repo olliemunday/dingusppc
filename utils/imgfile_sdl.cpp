@@ -94,6 +94,11 @@ uint64_t ImgFile::size() const
     return impl->backend->size();
 }
 
+bool ImgFile::ready(uint64_t, uint64_t) const
+{
+    return true;
+}
+
 uint64_t ImgFile::read(void* buf, uint64_t offset, uint64_t length) const
 {
     if (!impl->backend) {

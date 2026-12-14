@@ -87,8 +87,13 @@ void ScsiCdromCmds::eject_medium() {
         this->illegal_request(ScsiError::REMOVAL_PREVENTED, 2, false);
     } else {
         LOG_F(INFO, "START_STOP_UNIT: medium eject requested");
-        this->eject_image();
+        this->open_tray();   // ejects the disc, if any
     }
+}
+
+void ScsiCdromCmds::load_medium() {
+    LOG_F(INFO, "START_STOP_UNIT: medium load requested");
+    this->close_tray();
 }
 
 int ScsiCdromCmds:: read_toc() {

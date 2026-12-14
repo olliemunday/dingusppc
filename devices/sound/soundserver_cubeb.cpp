@@ -30,6 +30,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <devices/sound/soundserver.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <chrono>
+#include <mutex>
 #include <functional>
 #include <loguru.hpp>
 #include <cubeb/cubeb.h>
@@ -53,6 +57,23 @@ typedef enum {
     SND_STREAM_CLOSED
 } Status;
 
+// Drain everything the output channel can deliver right now, without playing
+// it. An empty pull runs a synchronous DBDMA step (threaded channels) that
+// may queue more data, so keep going across those; but a channel that keeps
+// reporting MoreData with nothing queued (waiting for its next command timer)
+// would otherwise spin this loop forever on the emulation thread.
+static void drain_out_channel(DmaOutChannel *dma_ch)
+{
+    int empty_pulls = 0;
+    while (empty_pulls < 64) {
+        uint8_t *chunk;
+        uint32_t chunk_size;
+        if (DmaPullResult::MoreData != dma_ch->pull_data(1024, &chunk_size, &chunk))
+            break;
+        empty_pulls = chunk_size ? 0 : empty_pulls + 1;
+    }
+}
+
 class SoundServer::Impl {
 public:
     Status status = SND_SERVER_DOWN;
@@ -61,6 +82,42 @@ public:
 
     TimerInfo deterministic_poll_timer;
     timer_cb deterministic_poll_cb;
+
+    // Host stream watchdog. A host stream can open and start fine and still
+    // never call back (e.g. a Bluetooth output device that is asleep or
+    // switching), and then the guest waits forever for its sound DMA to
+    // finish: the ROM hangs in its startup chime loop. While the host callback
+    // is silent for longer than HOST_STALL_NS the watchdog drains the channel
+    // itself; pull_mtx keeps the two from walking the DBDMA program at once.
+    DmaOutChannel *dma_ch = nullptr;
+    std::mutex pull_mtx;
+    std::atomic<int64_t> last_host_cb_ns{0};
+    TimerInfo watchdog_timer;
+    static constexpr int64_t HOST_STALL_NS = 200000000; // 200 ms
+
+    static int64_t host_now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void drain_dma() { drain_out_channel(this->dma_ch); }
+
+    void start_watchdog() {
+        last_host_cb_ns.store(host_now_ns(), std::memory_order_relaxed);
+        if (this->watchdog_timer.active)
+            return;
+        TimerManager::get_instance()->add_cyclic_timer(this->watchdog_timer,
+            MSECS_TO_NSECS(20), [this](uint64_t, uint64_t) {
+                if (!this->dma_ch || !this->dma_ch->is_out_active())
+                    return;
+                if (host_now_ns() - last_host_cb_ns.load(std::memory_order_relaxed) < HOST_STALL_NS)
+                    return;
+                // Never block the emulation thread on the host audio thread.
+                std::unique_lock<std::mutex> lk(this->pull_mtx, std::try_to_lock);
+                if (lk.owns_lock())
+                    this->drain_dma();
+            });
+    }
 
     // Only one thing may walk the output DBDMA program, so arm this drain only
     // when no host stream is pulling from it. Cancelled by close_out_stream().
@@ -145,10 +202,21 @@ static long sound_out_callback(cubeb_stream* /*stream*/, void* user_data,
     int16_t* in_buf, * out_buf;
     uint32_t got_len;
     long frames, out_frames;
-    DmaOutChannel *dma_ch = static_cast<DmaOutChannel*>(user_data); /* C API baby! */
+    auto *impl = static_cast<SoundServer::Impl*>(user_data); /* C API baby! */
+    DmaOutChannel *dma_ch = impl->dma_ch;
+
+    impl->last_host_cb_ns.store(SoundServer::Impl::host_now_ns(), std::memory_order_relaxed);
 
     if (!dma_ch->is_out_active()) {
         return 0;
+    }
+
+    // The watchdog is draining right now (the host stalled); play silence
+    // for this period rather than block the host audio thread.
+    std::unique_lock<std::mutex> lk(impl->pull_mtx, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        memset(output_buffer, 0, (size_t)req_frames * 4);
+        return req_frames;
     }
 
     out_buf = (int16_t*)output_buffer;
@@ -174,8 +242,14 @@ static long sound_out_callback(cubeb_stream* /*stream*/, void* user_data,
                 out_frames += frames;
             }
             else {
-                /* The DMA might not be running yet */
+                /* The DMA might not be running yet; retrying here would
+                   spin the host audio thread, so output silence instead. */
                 LOG_F(SOUNDOUT, "MoreData req_frames:%ld got_len:%ld ; Didn't get qdata", req_frames, (long)got_len);
+                // Pad rather than return short: a short count tells cubeb
+                // the stream is draining and it stops calling back.
+                memset(out_buf, 0, (size_t)req_frames * 4);
+                out_frames += req_frames;
+                break;
             }
         }
         else {
@@ -197,20 +271,13 @@ int SoundServer::open_out_stream(uint32_t sample_rate, DmaOutChannel *dma_ch)
     // Set up a cyclic-timer DMA drain callback. It keeps the guest sound DMA
     // advancing even if the host audio stream cannot be started, otherwise
     // the guest sound driver would stall forever waiting for DMA interrupts.
+    impl->dma_ch = dma_ch;
     impl->deterministic_poll_cb = [dma_ch](uint64_t, uint64_t) {
         if (!dma_ch->is_out_active()) {
            return;
         }
         // Drain the DMA buffer, but don't do anything else.
-        while(1) {
-            uint8_t *chunk;
-            uint32_t chunk_size;
-            if (DmaPullResult::MoreData == dma_ch->pull_data(1024, &chunk_size, &chunk)) {
-                ;
-            } else {
-                break;
-            }
-        }
+        drain_out_channel(dma_ch);
     };
 
     if (is_deterministic) {
@@ -248,7 +315,7 @@ int SoundServer::open_out_stream(uint32_t sample_rate, DmaOutChannel *dma_ch)
 
     res = cubeb_stream_init(impl->cubeb_ctx, &impl->out_stream, "SndOut stream",
                             NULL, NULL, NULL, &params, latency_frames,
-                            sound_out_callback, status_callback, dma_ch);
+                            sound_out_callback, status_callback, impl.get());
     if (res != CUBEB_OK) {
         LOG_F(ERROR, "Could not open sound output stream, error: %d", res);
         impl->start_dma_drain("No host audio output stream");
@@ -276,7 +343,9 @@ int SoundServer::start_out_stream()
     }
 
     int res = cubeb_stream_start(impl->out_stream);
-    if (res != CUBEB_OK) {
+    if (res == CUBEB_OK) {
+        impl->start_watchdog();
+    } else {
         // Fall back to draining the guest sound DMA via a cyclic timer so
         // that the guest sound driver does not stall waiting for DMA progress
         // that the failed host stream will never provide.
@@ -289,6 +358,9 @@ void SoundServer::close_out_stream()
 {
     if (impl->deterministic_poll_timer.active) {
         TimerManager::get_instance()->cancel_timer(impl->deterministic_poll_timer);
+    }
+    if (impl->watchdog_timer.active) {
+        TimerManager::get_instance()->cancel_timer(impl->watchdog_timer);
     }
     if (!impl->out_stream) {
         impl->status = SND_STREAM_CLOSED;

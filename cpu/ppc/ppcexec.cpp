@@ -23,6 +23,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <loguru.hpp>
 #include "ppcemu.h"
 #include "ppcmmu.h"
+#include <devices/memctrl/memctrlbase.h>
 #include "ppcdisasm.h"
 #include <debugger/symbols.h>
 
@@ -30,6 +31,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <atomic>
 #include <cinttypes>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -38,6 +41,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <stdio.h>
 #include <string>
 #include <thread>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #ifdef __APPLE__
     #ifdef USE_CLOCK_GETTIME_NSEC_NP
@@ -65,6 +72,7 @@ using namespace dppc_interpreter;
 MemCtrlBase* mem_ctrl_instance = 0;
 
 bool is_601 = false;
+bool is_altivec = false;
 bool include_601 = false;
 PPCPowMode ppc_pow_mode = PPCPowMode::None;
 uint32_t ppc_pow_hid0_mask = 0;
@@ -142,6 +150,9 @@ bool thrm_exception_pending = false;
 
 /* variables related to virtual time */
 std::atomic<bool> g_realtime = false;
+// --paced: in instruction-timed (non-realtime) mode, guest time a napping
+// CPU skips is slept on the host, so an idle guest runs at wall-clock pace.
+std::atomic<bool> g_paced = false;
 std::atomic<uint64_t> g_nanoseconds_base;
 // Fixed-point nanoseconds, with four fractional bits. This provides enough
 // precision for the supported CPU clocks and over 36 years before overflow.
@@ -149,8 +160,8 @@ using FixedNanoseconds = uint64_t;
 static constexpr int VIRT_TIME_FRAC_BITS = 4;
 static constexpr FixedNanoseconds FIXED_INSTRUCTION_PERIOD =
     16ULL << VIRT_TIME_FRAC_BITS; // 16ns/instruction (62.5 MHz)
-static FixedNanoseconds g_virt_time;
-static FixedNanoseconds g_instruction_period;
+FixedNanoseconds g_virt_time;          // extern in ppcemu.h for branch_folding()
+FixedNanoseconds g_instruction_period;
 static PPC_CPU_TimingMode g_cpu_timing_mode = PPC_CPU_TimingMode::Fixed;
 
 static constexpr FixedNanoseconds instruction_period_for_frequency(uint64_t core_freq_hz)
@@ -166,6 +177,7 @@ void set_cpu_timing_mode(PPC_CPU_TimingMode mode)
 
 /* when true, sleep an idle guest in realtime mode to save host CPU */
 std::atomic<bool> g_idle_cpu_save = false;
+uint64_t g_rt_idle_ns = 0;   // guest time spent napping (MSR[POW]) in the block executor; bench statistic
 
 /* global variables related to the timebase facility */
 uint64_t tbr_wr_timestamp;  // stores vCPU virtual time of the last TBR write
@@ -285,11 +297,13 @@ static PPCOpcode OpcodeGrabber[64 * 2048];
     everything else is the same.*/
 static PPCOpcode OpcodeGrabberNoFPU[64 * 2048];
 
+
 void ppc_msr_did_change(uint32_t old_msr_val, uint32_t new_msr_val, bool set_next_instruction_address) {
     ppc_state.msr = new_msr_val;
     if ((old_msr_val ^ new_msr_val) & MSR::FP) {
         bool newFP = (new_msr_val & MSR::FP) != 0;
         ppc_opcode_grabber = newFP ? OpcodeGrabber : OpcodeGrabberNoFPU;
+        jit_link_select();
         //LOG_F(INFO, "changed FP to %s at %08x", newFP ? "yes" : "no", ppc_state.pc);
 #if 1
         exec_flags |= EXEF_OPC_DECODER;
@@ -408,7 +422,11 @@ void ppc_main_opcode(PPCOpcode *opcodeGrabber, uint32_t opcode)
 }
 
 static long long cpu_now_ns() {
-#ifdef __APPLE__
+#if defined(__EMSCRIPTEN__)
+    // Direct performance.now() import; avoids the timespec/WASI conversions
+    // behind std::chrono. Resolution is ~5 us in a cross-origin-isolated page.
+    return (long long)(emscripten_get_now() * 1e6);
+#elif defined(__APPLE__)
     #ifdef USE_CLOCK_GETTIME_NSEC_NP
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     #else
@@ -420,10 +438,33 @@ static long long cpu_now_ns() {
 #endif
 }
 
+#ifdef __EMSCRIPTEN__
+// Browser build, realtime mode: every host clock read is a JS call
+// (performance.now()), and reading it on every mftb/timer check cost ~20% of
+// CPU time. Cache one reading and refresh it only at the interpreter loop's
+// clock-poll points (every 32-256 instructions), at the end of each event
+// pass and in the sleep loop. Staleness is a few hundred instructions, below
+// performance.now()'s own resolution. The single-threaded worker means no
+// other thread reads the cache.
+static uint64_t g_rt_now_cache = 0;
+static bool     g_rt_now_valid = false;
+static inline void rt_clock_invalidate() { g_rt_now_valid = false; }
+#else
+static inline void rt_clock_invalidate() {}
+#endif
+
 uint64_t get_virt_time_ns()
 {
     if (g_realtime.load(std::memory_order_relaxed)) {
+#ifdef __EMSCRIPTEN__
+        if (!g_rt_now_valid) {
+            g_rt_now_cache = cpu_now_ns() - g_nanoseconds_base.load(std::memory_order_relaxed);
+            g_rt_now_valid = true;
+        }
+        return g_rt_now_cache;
+#else
         return cpu_now_ns() - g_nanoseconds_base.load(std::memory_order_relaxed);
+#endif
     } else {
         return g_virt_time >> VIRT_TIME_FRAC_BITS;
     }
@@ -431,6 +472,7 @@ uint64_t get_virt_time_ns()
 
 void set_virt_time_ns(uint64_t time_now)
 {
+    rt_clock_invalidate();
     if (g_realtime.load(std::memory_order_relaxed)) {
         g_nanoseconds_base.store(cpu_now_ns() - time_now, std::memory_order_relaxed);
     } else {
@@ -439,6 +481,7 @@ void set_virt_time_ns(uint64_t time_now)
     uint64_t time_new = get_virt_time_ns();
     if (g_realtime.load(std::memory_order_relaxed) && time_new > time_now) {
         g_nanoseconds_base.fetch_add(2 * (time_new - time_now), std::memory_order_relaxed);
+        rt_clock_invalidate();
         time_new = get_virt_time_ns();
     }
     LOG_F(INFO, "time before: %lld  after: %lld  change: %lld", time_now, time_new, time_new - time_now);
@@ -608,10 +651,67 @@ static bool guest_is_idle()
     return false;
 }
 
+// The realtime timer thread waits for the earliest timer deadline it last
+// saw. Timers added since (notably the 500 ns DBDMA/ATA steps, which are
+// re-armed from inside timer callbacks) can be due much earlier, so the
+// interpreter kicks the thread whenever the earliest deadline moved before
+// the one it is waiting for. Without this every DMA step waited for the
+// next unrelated timer (VBL etc.), making realtime disk I/O ~100x slower.
+static std::mutex              g_rt_wait_mtx;
+static std::condition_variable g_rt_wait_cv;
+static std::atomic<uint32_t>   g_rt_wait_gen{0};
+static std::atomic<uint64_t>   g_rt_wait_deadline{UINT64_MAX};
+
+static inline void realtime_timer_kick(uint64_t next_ns)
+{
+#ifdef __EMSCRIPTEN__
+    (void)next_ns; // no timer thread to wake in the browser build
+    return;
+#endif
+    if (next_ns && next_ns < g_rt_wait_deadline.load()) {
+        g_rt_wait_deadline.store(next_ns);
+        {
+            std::lock_guard<std::mutex> lk(g_rt_wait_mtx);
+            g_rt_wait_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_rt_wait_cv.notify_one();
+    }
+}
+
+// Realtime mode: deadline of a timer due within RT_NEAR_NS, or 0. The
+// interpreter loop polls the host clock for it itself every few dozen
+// instructions. Relying on the timer thread alone added its wakeup latency
+// (a condition-variable wake, often tens of microseconds) to every short
+// device delay: chained sequencer steps that take ~4 us took 60-70 us,
+// which is right at the AppleMesh driver's Arbitrate timeout and made the
+// realtime boot stall at random. CPU thread only.
+static uint64_t g_rt_near_deadline = 0;
+static constexpr int64_t RT_NEAR_NS = 500000;
+static constexpr int RT_POLL_INSTRS = 32;
+#ifdef __EMSCRIPTEN__
+// Browser build: there is no timer thread (single-threaded worker), so the
+// interpreter loop is the only thing that fires realtime timers. It always
+// has a deadline to poll for; far deadlines are polled less often because
+// each clock read is a JS call.
+static constexpr int RT_FAR_POLL_INSTRS = 256;
+static int g_rt_poll_reload = RT_POLL_INSTRS;
+#endif
+
 static void process_events_real()
 {
     exec_timer.store(false);
     uint64_t next_ns = TimerManager::get_instance()->process_timers();
+    realtime_timer_kick(next_ns);
+#ifdef __EMSCRIPTEN__
+    {
+        uint64_t now = get_virt_time_ns();
+        bool near = next_ns && (int64_t)(next_ns - now) < RT_NEAR_NS;
+        g_rt_near_deadline = next_ns ? next_ns : now + TIMER_POLL_INTERVAL_NS;
+        g_rt_poll_reload = near ? RT_POLL_INSTRS : RT_FAR_POLL_INSTRS;
+    }
+#else
+    g_rt_near_deadline = (next_ns && (int64_t)(next_ns - get_virt_time_ns()) < RT_NEAR_NS) ? next_ns : 0;
+#endif
     if (g_idle_cpu_save.load(std::memory_order_relaxed)) {
         if (guest_is_idle()) {
             // The guest is idling: sleep until the next scheduled event
@@ -638,12 +738,70 @@ static void process_events_real()
                 g_idle_throttle_active.store(true, std::memory_order_relaxed);
                 if (sleep_ns > 0)
                     std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+                rt_clock_invalidate();
                 return;
             }
         }
     }
     g_idle_throttle_active.store(false, std::memory_order_relaxed);
 }
+
+#ifdef __EMSCRIPTEN__
+// Realtime mode, guest napping (MSR[POW]): block the worker until the next
+// timer deadline instead of spinning on the clock. workerApi.sleep uses
+// Atomics.wait, returns early on host input and runs Infinite Mac's
+// periodic tasks. Guest time is the host clock, so nothing is skipped.
+static void rt_idle_nap()
+{
+    rt_clock_invalidate();
+    const uint64_t now = get_virt_time_ns();
+    const uint64_t dl  = g_rt_near_deadline;
+    if (!dl || dl <= now)
+        return;
+    const uint64_t ns = std::min<uint64_t>(dl - now, 8000000ULL);
+    if (ns < 200000ULL)   // short gaps: keep polling
+        return;
+    EM_ASM({ workerApi.sleep($0); }, (double)ns / 1e9);
+    rt_clock_invalidate();
+}
+#endif
+
+#ifdef __EMSCRIPTEN__
+// Adaptive realtime clock polling (block executor). Each clock read is a JS
+// call (performance.now), and fixed 32/256-instruction polling spent ~12% of
+// CPU on it. Instead, estimate the guest instruction rate and schedule the
+// next poll at half the time remaining to the next timer deadline, capped
+// at RT_POLL_MAX_NS so the cached clock (mftb, timer reads) stays fresh.
+static constexpr uint64_t RT_POLL_MAX_NS = 50000;   // 50 us
+static uint64_t g_rt_last_poll_ns;
+static int      g_rt_last_reload = RT_POLL_INSTRS;
+static uint64_t g_rt_rate = 64 << 10;               // instrs per us, 10-bit fraction
+
+static int rt_adaptive_poll(int countdown)
+{
+    rt_clock_invalidate();
+    uint64_t now = get_virt_time_ns();
+    // instructions executed since the previous poll (countdown <= 0 here)
+    const uint64_t executed = (uint64_t)(g_rt_last_reload - countdown);
+    const uint64_t elapsed  = now - g_rt_last_poll_ns;
+    if (elapsed >= 2000 && elapsed < 10000000) {
+        const uint64_t r = (executed << 10) * 1000 / elapsed;
+        g_rt_rate = (g_rt_rate * 3 + r) >> 2;   // EMA; idle sleeps only lower it (safe)
+        g_rt_rate = std::clamp<uint64_t>(g_rt_rate, 4 << 10, 1000 << 10);
+    }
+    if (now >= g_rt_near_deadline) {
+        process_events_real();
+        now = get_virt_time_ns();
+    }
+    g_rt_last_poll_ns = now;
+    uint64_t wait_ns = g_rt_near_deadline > now ? (g_rt_near_deadline - now) / 2 : 0;
+    wait_ns = std::min(wait_ns, RT_POLL_MAX_NS);
+    int64_t reload = (int64_t)((wait_ns * g_rt_rate / 1000) >> 10);
+    reload = std::max<int64_t>(reload, RT_POLL_INSTRS);
+    g_rt_last_reload = (int)reload;
+    return (int)reload;
+}
+#endif
 
 static uint64_t process_events()
 {
@@ -693,13 +851,6 @@ uint64_t get_instruction_period()
     return g_instruction_period;
 }
 
-void branch_folding()
-{
-    if (!g_realtime.load(std::memory_order_relaxed)) {
-        g_virt_time -= g_instruction_period;
-    }
-}
-
 // In realtime mode the interpreter loop must not poll the clock: guest
 // time follows the host clock, so a timer's guest-time deadline is a
 // fixed wall-clock instant. A dedicated thread sleeps until that instant
@@ -729,7 +880,14 @@ static void realtime_timer_thread_fn()
             std::this_thread::sleep_for(std::chrono::nanoseconds(IDLE_MAX_SLEEP_NS));
             continue;
         }
+        const uint32_t gen = g_rt_wait_gen.load(std::memory_order_relaxed);
         const uint64_t deadline_ns = timer_manager->get_next_timeout_ns();
+        g_rt_wait_deadline.store(deadline_ns ? deadline_ns : UINT64_MAX);
+        // An earlier timer added between the queue read and the store above
+        // was compared by realtime_timer_kick against the previous (stale)
+        // deadline and may not have kicked us; re-check before waiting.
+        if (timer_manager->get_next_timeout_ns() != deadline_ns)
+            continue;
         if (deadline_ns == 0) {
             // No timer pending: nothing to schedule, the interpreter loop
             // keeps executing on its own instruction-count budget.
@@ -741,12 +899,38 @@ static void realtime_timer_thread_fn()
         // instant to wake up at is the deadline plus the base.
         const uint64_t target_wall_ns = deadline_ns + g_nanoseconds_base.load(std::memory_order_relaxed);
         const uint64_t now_ns = cpu_now_ns();
-        if (target_wall_ns > now_ns) {
-            std::this_thread::sleep_for(std::chrono::nanoseconds(target_wall_ns - now_ns));
+        if (target_wall_ns > now_ns + 50000) {
+            // Wait, but wake early if an earlier timer shows up; then
+            // re-evaluate the deadline from the top.
+            // Either way the loop re-evaluates: a timeout leaves us within
+            // 20 us of the deadline, which the spin below finishes.
+            std::unique_lock<std::mutex> lk(g_rt_wait_mtx);
+            g_rt_wait_cv.wait_for(lk, std::chrono::nanoseconds(target_wall_ns - now_ns - 20000),
+                [gen] { return g_rt_wait_gen.load(std::memory_order_relaxed) != gen ||
+                               g_realtime_timer_stop.load(std::memory_order_relaxed); });
+            continue;
+        } else if (target_wall_ns > now_ns) {
+            // Too short for a reliable host sleep: spin.
+            while (cpu_now_ns() < target_wall_ns &&
+                   g_rt_wait_gen.load(std::memory_order_relaxed) == gen)
+                std::this_thread::yield();
+            if (g_rt_wait_gen.load(std::memory_order_relaxed) != gen)
+                continue;
         } else if (exec_timer.load(std::memory_order_relaxed)) {
             // The interpreter is already about to process events; do not
-            // stampede it with an immediate wakeup.
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            // stampede it with an immediate wakeup. Wait for it to consume
+            // the request and then re-evaluate: the next deadline may be
+            // only microseconds away. (A blind 100 us sleep here delayed
+            // such timers by ~100 us - e.g. the Cuda SR ack 61 us after a
+            // packet arrived after the 13 us TREQ assertion, and the ROM
+            // took its collision path and hung reading zeros at FFF84270.)
+            const uint64_t give_up_ns = now_ns + 100000;
+            while (exec_timer.load(std::memory_order_relaxed) &&
+                   cpu_now_ns() < give_up_ns &&
+                   !g_realtime_timer_stop.load(std::memory_order_relaxed))
+                std::this_thread::yield();
+            if (!exec_timer.load(std::memory_order_relaxed))
+                continue;
         }
         exec_timer.store(true, std::memory_order_relaxed);
     }
@@ -754,6 +938,9 @@ static void realtime_timer_thread_fn()
 
 void start_realtime_timer_thread()
 {
+#ifdef __EMSCRIPTEN__
+    return; // single-threaded browser build: the interpreter polls instead
+#endif
     if (!g_realtime_timer_stop.exchange(false)) {
         return; // already running
     }
@@ -765,6 +952,11 @@ void stop_realtime_timer_thread()
     if (g_realtime_timer_stop.exchange(true)) {
         return; // already stopped
     }
+    {
+        std::lock_guard<std::mutex> lk(g_rt_wait_mtx);
+        g_rt_wait_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_rt_wait_cv.notify_one();
     if (g_realtime_timer_thread.joinable()) {
         g_realtime_timer_thread.join();
     }
@@ -812,9 +1004,54 @@ typedef enum {
     real,
 } ppc_time_type_t;
 
+uint64_t g_sleep_skipped_ns = 0; // guest time skipped while the CPU napped
+
+// Paced mode: sleep the host for the guest time a nap skips. Naps are often
+// far shorter than a reliable host sleep (500 ns DMA steps), so the skipped
+// time accumulates as debt and is slept off once it reaches PACE_MIN_SLEEP_NS;
+// oversleeping is credited against later naps. Busy guest work never adds
+// debt, so the guest gets ahead of the wall clock by however much faster than
+// the instruction-timing model the host executes, which is the point.
+static int64_t g_pace_debt_ns = 0;
+static constexpr int64_t PACE_MIN_SLEEP_NS = 1000000;   // 1 ms
+// Naps never span more than the 11 ms host event poll timer, so this cap only
+// bounds pathological cases (no timers armed at all).
+static constexpr int64_t PACE_MAX_SLEEP_NS = 100000000;
+static constexpr int64_t PACE_MAX_CREDIT_NS = 2000000;
+
+static void pace_nap(uint64_t skipped_ns)
+{
+    g_pace_debt_ns += (int64_t)std::min<uint64_t>(skipped_ns, 1000000000ULL);
+    if (g_pace_debt_ns < PACE_MIN_SLEEP_NS)
+        return;
+    const int64_t want = std::min(g_pace_debt_ns, PACE_MAX_SLEEP_NS);
+#ifdef __EMSCRIPTEN__
+    // Single-threaded worker: sleep_for would busy-wait. Block in
+    // Atomics.wait through the worker API instead; it also returns early
+    // on host input and runs Infinite Mac's periodic tasks.
+    const double t0 = emscripten_get_now();
+    EM_ASM({ workerApi.sleep($0); }, (double)want / 1e9);
+    const int64_t slept = (int64_t)((emscripten_get_now() - t0) * 1e6);
+#else
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(std::chrono::nanoseconds(want));
+    const int64_t slept = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+#endif
+    // Debt beyond the cap is dropped rather than carried.
+    g_pace_debt_ns = std::max(std::min(g_pace_debt_ns, PACE_MAX_SLEEP_NS) - slept,
+                              -PACE_MAX_CREDIT_NS);
+}
+
 // inner interpreter loop
 template <ppc_exec_type_t exec_type, endian_switch endian, ppc_time_type_t time_type>
-static void ppc_exec_inner(uint32_t start_addr, uint32_t size)
+static
+// Under Emscripten, inlining this into ppc_exec() (which calls setjmp)
+// produces very slow code, so keep it out of line there.
+#ifdef __EMSCRIPTEN__
+__attribute__((noinline))
+#endif
+void ppc_exec_inner(uint32_t start_addr, uint32_t size)
 {
     struct EmptyDummy {};
     std::conditional_t<time_type == virt, FixedNanoseconds, EmptyDummy> event_deadline;
@@ -827,6 +1064,7 @@ static void ppc_exec_inner(uint32_t start_addr, uint32_t size)
     uint32_t eb_start, eb_end = 0;
     uint32_t opcode;
     PPCOpcode* opcode_grabber = ppc_opcode_grabber;
+    [[maybe_unused]] int rt_poll_countdown = RT_POLL_INSTRS;
     uint8_t* pc_real;
 
     while (power_on) {
@@ -865,6 +1103,17 @@ static void ppc_exec_inner(uint32_t start_addr, uint32_t size)
         if constexpr (time_type == real) {
             if (exec_timer.load(std::memory_order_relaxed)) [[unlikely]] {
                 process_events_real();
+            } else if (g_rt_near_deadline) [[unlikely]] {
+                if (--rt_poll_countdown <= 0) {
+#ifdef __EMSCRIPTEN__
+                    rt_poll_countdown = g_rt_poll_reload;
+#else
+                    rt_poll_countdown = RT_POLL_INSTRS;
+#endif
+                    rt_clock_invalidate();
+                    if (get_virt_time_ns() >= g_rt_near_deadline)
+                        process_events_real();
+                }
             }
         }
 
@@ -876,13 +1125,21 @@ static void ppc_exec_inner(uint32_t start_addr, uint32_t size)
                         instruction_period = g_instruction_period;
                     }
                     if constexpr (time_type == real) {
+                        rt_clock_invalidate();
                         process_events_real();
                     }
                     if (!(exec_flags & EXEF_SLEEP)) {
                         break;
                     }
+#ifdef __EMSCRIPTEN__
+                    if constexpr (time_type == real)
+                        rt_idle_nap();
+#endif
                     if constexpr (time_type == virt) {
                         if (event_deadline > g_virt_time) {
+                            g_sleep_skipped_ns += event_deadline - g_virt_time;
+                            if (g_paced.load(std::memory_order_relaxed))
+                                pace_nap((event_deadline - g_virt_time) >> VIRT_TIME_FRAC_BITS);
                             g_virt_time = event_deadline;
                         } else {
                             g_virt_time += instruction_period;
@@ -929,6 +1186,816 @@ template void ppc_exec_inner<main, big_end   , real>(uint32_t start_addr, uint32
 template void ppc_exec_inner<main, little_end, virt>(uint32_t start_addr, uint32_t size);
 template void ppc_exec_inner<main, little_end, real>(uint32_t start_addr, uint32_t size);
 
+// ---------------------------------------------------------------------------
+// Pre-decoded block interpreter (big-endian, main loop only).
+//
+// A block is a run of up to BLK_MAX instructions inside one page, ending
+// after the first branch-class instruction (primary opcodes 16-19, which
+// include sc, rfi and isync) or icbi. Each entry holds the byte-swapped
+// opcode and its handler, so the per-instruction work is one indirect call
+// and an exec_flags test; guest time and timer events are accounted once
+// per block. Blocks are keyed by host address (= physical location) and
+// FPU state, validated by the first instruction word and a global
+// generation that icbi / HID0[ICFI] bump. Software must issue icbi after
+// writing code (the G4 does not keep its I-cache coherent), which is what
+// keeps blocks fresh. DPPC_NO_BLOCKS=1 selects the plain loop.
+// ---------------------------------------------------------------------------
+// Per-physical-page generations (hashed to 64K pages); icbi bumps one,
+// HID0[ICFI] bumps all.
+uint32_t g_blk_pg_gen[1u << 16];
+// State shared with JIT-compiled regions (ppcjit.inc), which do the
+// dispatcher's per-block work themselves on internal block transitions:
+// set whenever a page generation changes (cleared before entering a region),
+// and the dispatcher's event deadline / instruction period / poll countdown.
+uint32_t g_jit_stale;
+static uint64_t g_blk_event_deadline, g_blk_instr_period;
+static int g_blk_rt_countdown;
+// Region links (ppcjit.inc): an exit of a compiled region caches the region
+// it last led to in a cell {target pc, host address, table slot, epoch} and
+// tail-calls it while the cell's epoch equals g_jit_link_epoch. A link stands
+// for what the dispatcher would find again: the same instruction translation
+// (ITLB), unchanged code (icbi generations) and the same compiled region in
+// that slot. There is one epoch per ITLB mode and MSR[FP] state, selected
+// when either changes; everything that drops ITLB entries, bumps a page
+// generation or reuses a JIT slot gives all of them new values.
+uint32_t g_jit_link_epoch;
+uint32_t* g_jit_link_cell;          // exit that just missed, for the dispatcher to fill
+uint64_t g_jit_link_invals;
+static uint32_t g_link_epochs[8], g_link_ctr;
+extern uint8_t CurITLBMode;
+void (*g_jit_link_wrap)();          // epoch counter wrapped: clear every cell
+void jit_link_select() {
+    g_jit_link_epoch = g_link_epochs[(CurITLBMode & 3) | (ppc_opcode_grabber == OpcodeGrabber ? 4 : 0)];
+}
+void jit_link_invalidate() {
+    g_jit_link_invals++;
+    if (g_link_ctr > 0xFFFFFF00u) { g_link_ctr = 0; if (g_jit_link_wrap) g_jit_link_wrap(); }
+    for (auto& e : g_link_epochs) e = ++g_link_ctr;
+    jit_link_select();
+}
+// Pages (same hash as g_blk_pg_gen) that had a block decoded since their
+// generation last changed. An icbi on any other page has nothing to
+// invalidate: no block, region or link carries the current generation.
+// (Loading code issues one icbi per cache line, millions during a boot.)
+static uint8_t g_blk_pg_used[1u << 16];
+uint64_t g_blk_inval_all_count;
+void blk_invalidate_all() {
+    g_blk_inval_all_count++;
+    g_jit_stale = 1;
+    jit_link_invalidate();
+    std::memset(g_blk_pg_used, 0, sizeof g_blk_pg_used);
+    for (auto& g : g_blk_pg_gen)
+        g++;
+}
+uint64_t g_blk_icbi_count;
+void blk_invalidate_ea(uint32_t ea) {
+    g_blk_icbi_count++;
+    uint32_t pa;
+    const TLBEntry& te = pCurDTLB1[(ea >> PPC_PAGE_SIZE_BITS) & (PPC_TLB1_SIZE - 1)];
+    if (te.tag == (ea & PPC_PAGE_MASK))
+        pa = te.phys_tag;
+    else if (!mmu_translate_dbg(ea, pa)) {
+        blk_invalidate_all();
+        return;
+    }
+    const uint32_t pi = (pa >> 12) & 0xFFFF;
+    if (!g_blk_pg_used[pi])
+        return;
+    g_blk_pg_used[pi] = 0;
+    g_jit_stale = 1;
+    jit_link_invalidate();
+    g_blk_pg_gen[pi]++;
+}
+
+extern TLBEntry* pCurITLB1;   // ppcmmu.cpp
+namespace {
+constexpr unsigned BLK_MAX  = 32;
+constexpr unsigned BLK_BITS = 16;
+// k selects an inline implementation of a hot instruction (0 = call fn);
+// d/a/b are pre-extracted register fields (meaning depends on k).
+struct BlkEntry { PPCOpcode fn; uint32_t op; uint8_t k, d, a, b; };
+enum : uint8_t {
+    K_CALL = 0, K_LI, K_ADDI, K_LIS, K_ADDIS, K_ORI, K_ORIS, K_RLWINM,
+    K_CMPI, K_CMPLI, K_CMP, K_CMPL, K_OR, K_ADD,
+    K_LWZ, K_LBZ, K_LHZ, K_STW, K_STB, K_STH, K_BC,
+    // JIT-only kinds (agent B): no inline case in the block interpreter, which
+    // reaches them through `default:` (fn called with the unmodified opcode).
+    K_JB, K_JBCL, K_JBCLR, K_JBCCTR, K_JSPR, K_JCR, K_JALU, K_JLOAD, K_JSTORE, K_JFP,
+    K_JNOP, K_JVEC,
+    K_JLIGHT,   // handler called without flushing the register cache (FP arithmetic, mftb)
+    K_JATOM,    // lwarx / stwcx.
+};
+struct Blk {
+    uintptr_t tag;
+    uint32_t  pgen;
+    uint32_t  raw0;   // first instruction word as stored in memory
+    uint32_t  n;
+    uint32_t  hits;   // executions since decode (JIT trigger)
+    uint32_t  jit;    // table index of compiled code, 0 = none
+    uint32_t  jit_k;  // JIT slot bookkeeping index
+    int32_t   jit_off;  // this block's byte offset from the region's first block
+    uint32_t  jit_ent;  // and its member index there (0 = it is the first block)
+    uint32_t  hle;    // HLE_LOOP_*: head of a guest loop that hle_loop_run() runs natively
+    uint64_t  jh;     // hash of the decoded contents (JIT cache key)
+    BlkEntry  e[BLK_MAX];
+};
+Blk* g_blk_table;
+// Block tags: host address of the first instruction, plus in the low bits
+// which opcode table the block was decoded with -- but only for blocks that
+// contain floating-point instructions (the tables differ only there:
+// ppc_fpu_off when MSR[FP] is clear). Other blocks are tagged 0 and serve
+// both states, so most code is stored (and compiled) once instead of twice.
+constexpr uintptr_t BLK_FP_ON = 1, BLK_FP_OFF = 2;
+inline uintptr_t blk_fp_cur() { return ppc_opcode_grabber == OpcodeGrabber ? BLK_FP_ON : BLK_FP_OFF; }
+// does the block tagged `tag` serve host address `key` in FP state `cur`?
+inline bool blk_tag_match(uintptr_t tag, uintptr_t key, uintptr_t cur) { return !((tag ^ key) & ~cur); }
+inline uint32_t blk_index(uintptr_t key) {
+    return ((key >> 2) ^ (key >> (2 + BLK_BITS))) & ((1u << BLK_BITS) - 1);
+}
+}
+#ifdef BLK_STATS
+static uint64_t st_blocks, st_instrs, st_decodes;
+void blk_stats_dump() {
+    fprintf(stderr, "BLKSTATS blocks=%llu instrs=%llu avg=%.2f decodes=%llu (%.3f%%) icbi=%llu\n",
+        (unsigned long long)st_blocks, (unsigned long long)st_instrs, st_blocks ? (double)st_instrs / st_blocks : 0.0,
+        (unsigned long long)st_decodes, st_blocks ? 100.0 * st_decodes / st_blocks : 0.0, (unsigned long long)g_blk_icbi_count);
+}
+#define BLK_STAT(x) x
+#else
+#define BLK_STAT(x)
+void blk_stats_dump() {}
+#endif
+
+// Blocks end at unconditional control transfers; conditional branches
+// leave the block dynamically (exec_flags) only when taken.
+static inline bool blk_terminator(uint32_t op) {
+    const uint32_t prim = op >> 26;
+    const uint32_t xo   = (op >> 1) & 0x3FF;
+    const bool bo_always = ((op >> 21) & 0x14) == 0x14;
+    switch (prim) {
+    case 17: case 18: return true;                       // sc, b
+    case 16: return bo_always;                           // bc always
+    case 19: return xo == 50 || xo == 150 ||             // rfi, isync
+                    ((xo == 16 || xo == 528) && bo_always); // bclr/bcctr always
+    case 31: return xo == 982;                           // icbi
+    default: return false;
+    }
+}
+
+extern bool disable_branch_folding; // ppcopcodes.cpp
+
+// Inline hot instructions in the block executor. Measured: +15% in wasm
+// (call_indirect is expensive there) but -8% natively on Apple M4, where
+// the extra switch dispatch costs more than the predicted indirect call.
+#ifndef BLK_INLINE
+#  ifdef __EMSCRIPTEN__
+#    define BLK_INLINE 1
+#  else
+#    define BLK_INLINE 0
+#  endif
+#endif
+
+static inline uint32_t blk_rot_mask(unsigned mb, unsigned me) {
+    uint32_t m1 = 0xFFFFFFFFUL >> mb;
+    uint32_t m2 = uint32_t(0xFFFFFFFFUL << (31 - me));
+    return (mb <= me) ? m2 & m1 : m1 | m2;
+}
+
+// JIT-only classification (wasm JIT, ppcjit.inc): returns a K_J* kind when
+// the opcode table maps the instruction to the exact standard handler the
+// JIT emitter replicates, else K_CALL. The entry's op is left untouched.
+static uint8_t blk_classify_ext(const BlkEntry& x) {
+    const uint32_t op = x.op;
+    const bool rc = op & 1;
+    const uint32_t xo = (op >> 1) & 0x3FF;
+    const unsigned rd = (op >> 21) & 31, ra = (op >> 16) & 31;
+    const bool upd_ld = ra && ra != rd;   // valid update-form load
+    PPCOpcode e = nullptr;
+    uint8_t k = K_CALL;
+    switch (op >> 26) {
+    case 7:  e = ppc_mulli; k = K_JALU; break;
+    case 8:  e = ppc_subfic; k = K_JALU; break;
+    case 12: e = ppc_addic<RC0>; k = K_JALU; break;
+    case 13: e = ppc_addic<RC1>; k = K_JALU; break;
+    case 20: e = ppc_rlwimi; k = K_JALU; break;
+    case 21: e = ppc_rlwinm; k = K_JALU; break;   // Rc=1 (Rc=0 is K_RLWINM)
+    case 23: e = ppc_rlwnm; k = K_JALU; break;
+    case 26: e = ppc_xori<SHFT0>; k = K_JALU; break;
+    case 27: e = ppc_xori<SHFT1>; k = K_JALU; break;
+    case 28: e = ppc_andirc<SHFT0>; k = K_JALU; break;
+    case 29: e = ppc_andirc<SHFT1>; k = K_JALU; break;
+    case 16: if ((op & 3) == 1) { e = ppc_bc<LK1, AA0>; k = K_JBCL; } break;
+    case 18: if (!(op & 2)) { e = rc ? PPCOpcode(ppc_b<LK1, AA0>) : PPCOpcode(ppc_b<LK0, AA0>); k = K_JB; } break;
+    case 33: if (upd_ld) { e = ppc_lzu<uint32_t>; k = K_JLOAD; } break;
+    case 35: if (upd_ld) { e = ppc_lzu<uint8_t>; k = K_JLOAD; } break;
+    case 41: if (upd_ld) { e = ppc_lzu<uint16_t>; k = K_JLOAD; } break;
+    case 42: e = ppc_lha; k = K_JLOAD; break;
+    case 43: if (upd_ld) { e = ppc_lhau; k = K_JLOAD; } break;
+    case 37: if (ra) { e = ppc_stu<uint32_t>; k = K_JSTORE; } break;
+    case 39: if (ra) { e = ppc_stu<uint8_t>; k = K_JSTORE; } break;
+    case 45: if (ra) { e = ppc_stu<uint16_t>; k = K_JSTORE; } break;
+    case 46: e = ppc_lmw; k = K_JLOAD; break;
+    case 47: e = ppc_stmw; k = K_JSTORE; break;
+    case 48: e = ppc_lfs; k = K_JFP; break;
+    case 50: e = ppc_lfd; k = K_JFP; break;
+    case 52: e = ppc_stfs; k = K_JFP; break;
+    case 54: e = ppc_stfd; k = K_JFP; break;
+    case 63:
+        if (!rc) switch (xo) {
+        case 72:  e = ppc_fmr<RC0>; k = K_JFP; break;
+        case 264: e = ppc_fabs<RC0>; k = K_JFP; break;
+        case 40:  e = ppc_fneg<RC0>; k = K_JFP; break;
+        case 136: e = ppc_fnabs<RC0>; k = K_JFP; break;
+        }
+        break;
+#ifdef DPPC_ALTIVEC
+    case 4:
+        k = K_JVEC;
+        if (op & 0x20) switch (op & 0x3F) {
+        case 32: e = altivec_vmhaddshs; break;
+        case 34: e = altivec_vmladduhm; break;
+        case 42: e = altivec_vsel; break;
+        case 43: e = altivec_vperm; break;
+        case 44: e = altivec_vsldoi; break;
+        }
+        else switch (op & 0x7FF) {
+        case 0:    e = altivec_vaddubm; break;
+        case 64:   e = altivec_vadduhm; break;
+        case 128:  e = altivec_vadduwm; break;
+        case 1024: e = altivec_vsububm; break;
+        case 1088: e = altivec_vsubuhm; break;
+        case 1152: e = altivec_vsubuwm; break;
+        case 2:    e = altivec_vmaxub; break;
+        case 66:   e = altivec_vmaxuh; break;
+        case 130:  e = altivec_vmaxuw; break;
+        case 258:  e = altivec_vmaxsb; break;
+        case 322:  e = altivec_vmaxsh; break;
+        case 386:  e = altivec_vmaxsw; break;
+        case 514:  e = altivec_vminub; break;
+        case 578:  e = altivec_vminuh; break;
+        case 642:  e = altivec_vminuw; break;
+        case 770:  e = altivec_vminsb; break;
+        case 834:  e = altivec_vminsh; break;
+        case 898:  e = altivec_vminsw; break;
+        case 1026: e = altivec_vavgub; break;
+        case 1090: e = altivec_vavguh; break;
+        case 1028: e = altivec_vand; break;
+        case 1092: e = altivec_vandc; break;
+        case 1156: e = altivec_vor; break;
+        case 1220: e = altivec_vxor; break;
+        case 1284: e = altivec_vnor; break;
+        case 6:    e = altivec_vcmpequbx<RC0>; break;
+        case 70:   e = altivec_vcmpequhx<RC0>; break;
+        case 134:  e = altivec_vcmpequwx<RC0>; break;
+        case 518:  e = altivec_vcmpgtubx<RC0>; break;
+        case 582:  e = altivec_vcmpgtuhx<RC0>; break;
+        case 646:  e = altivec_vcmpgtuwx<RC0>; break;
+        case 774:  e = altivec_vcmpgtsbx<RC0>; break;
+        case 838:  e = altivec_vcmpgtshx<RC0>; break;
+        case 902:  e = altivec_vcmpgtswx<RC0>; break;
+        case 260:  e = altivec_vslb; break;
+        case 324:  e = altivec_vslh; break;
+        case 388:  e = altivec_vslw; break;
+        case 516:  e = altivec_vsrb; break;
+        case 580:  e = altivec_vsrh; break;
+        case 644:  e = altivec_vsrw; break;
+        case 772:  e = altivec_vsrab; break;
+        case 836:  e = altivec_vsrah; break;
+        case 900:  e = altivec_vsraw; break;
+        case 524:  e = altivec_vspltb; break;
+        case 588:  e = altivec_vsplth; break;
+        case 652:  e = altivec_vspltw; break;
+        case 780:  e = altivec_vspltisb; break;
+        case 844:  e = altivec_vspltish; break;
+        case 908:  e = altivec_vspltisw; break;
+        case 270:  e = altivec_vpkshus; break;
+        case 12:   e = altivec_vmrghb; break;
+        case 76:   e = altivec_vmrghh; break;
+        case 140:  e = altivec_vmrghw; break;
+        case 268:  e = altivec_vmrglb; break;
+        case 332:  e = altivec_vmrglh; break;
+        case 396:  e = altivec_vmrglw; break;
+        }
+        break;
+#endif
+    case 19:
+        switch (xo) {
+        case 16:  e = rc ? PPCOpcode(ppc_bclr<LK1>) : PPCOpcode(ppc_bclr<LK0>); k = K_JBCLR; break;
+        case 528: if (op & (4u << 21)) {   // forms that do not test CTR
+                      e = rc ? PPCOpcode(ppc_bcctr<LK1, NOT601>) : PPCOpcode(ppc_bcctr<LK0, NOT601>); k = K_JBCCTR; }
+                  break;
+        case 0:   e = ppc_mcrf; k = K_JCR; break;
+        case 33:  e = ppc_crnor; k = K_JCR; break;
+        case 129: e = ppc_crandc; k = K_JCR; break;
+        case 193: e = ppc_crxor; k = K_JCR; break;
+        case 225: e = ppc_crnand; k = K_JCR; break;
+        case 257: e = ppc_crand; k = K_JCR; break;
+        case 289: e = ppc_creqv; k = K_JCR; break;
+        case 417: e = ppc_crorc; k = K_JCR; break;
+        case 449: e = ppc_cror; k = K_JCR; break;
+        }
+        break;
+    case 31:
+        k = K_JALU;
+        switch (xo) {
+        case 8:   e = rc ? PPCOpcode(ppc_subf<CARRY1, RC1, OV0>) : PPCOpcode(ppc_subf<CARRY1, RC0, OV0>); break;
+        case 40:  e = rc ? PPCOpcode(ppc_subf<CARRY0, RC1, OV0>) : PPCOpcode(ppc_subf<CARRY0, RC0, OV0>); break;
+        case 104: e = rc ? PPCOpcode(ppc_neg<RC1, OV0>) : PPCOpcode(ppc_neg<RC0, OV0>); break;
+        case 136: e = rc ? PPCOpcode(ppc_subfe<RC1, OV0>) : PPCOpcode(ppc_subfe<RC0, OV0>); break;
+        case 200: e = rc ? PPCOpcode(ppc_subfze<RC1, OV0>) : PPCOpcode(ppc_subfze<RC0, OV0>); break;
+        case 232: e = rc ? PPCOpcode(ppc_subfme<RC1, OV0>) : PPCOpcode(ppc_subfme<RC0, OV0>); break;
+        case 10:  e = rc ? PPCOpcode(ppc_add<CARRY1, RC1, OV0>) : PPCOpcode(ppc_add<CARRY1, RC0, OV0>); break;
+        case 138: e = rc ? PPCOpcode(ppc_adde<RC1, OV0>) : PPCOpcode(ppc_adde<RC0, OV0>); break;
+        case 202: e = rc ? PPCOpcode(ppc_addze<RC1, OV0>) : PPCOpcode(ppc_addze<RC0, OV0>); break;
+        case 234: e = rc ? PPCOpcode(ppc_addme<RC1, OV0>) : PPCOpcode(ppc_addme<RC0, OV0>); break;
+        case 266: e = rc ? PPCOpcode(ppc_add<CARRY0, RC1, OV0>) : PPCOpcode(ppc_add<CARRY0, RC0, OV0>); break;
+        case 11:  e = rc ? PPCOpcode(ppc_mulhwu<RC1>) : PPCOpcode(ppc_mulhwu<RC0>); break;
+        case 75:  e = rc ? PPCOpcode(ppc_mulhw<RC1>) : PPCOpcode(ppc_mulhw<RC0>); break;
+        case 235: e = rc ? PPCOpcode(ppc_mullw<RC1, OV0>) : PPCOpcode(ppc_mullw<RC0, OV0>); break;
+        case 459: if (!rc && !is_601) e = ppc_divwu<RC0, OV0>; break;
+        case 491: if (!rc && !is_601) e = ppc_divw<RC0, OV0>; break;
+        case 24:  e = rc ? PPCOpcode(ppc_shift<LEFT1, RC1>) : PPCOpcode(ppc_shift<LEFT1, RC0>); break;
+        case 536: e = rc ? PPCOpcode(ppc_shift<RIGHT0, RC1>) : PPCOpcode(ppc_shift<RIGHT0, RC0>); break;
+        case 28:  e = rc ? PPCOpcode(ppc_logical<ppc_and, RC1>) : PPCOpcode(ppc_logical<ppc_and, RC0>); break;
+        case 60:  e = rc ? PPCOpcode(ppc_logical<ppc_andc, RC1>) : PPCOpcode(ppc_logical<ppc_andc, RC0>); break;
+        case 124: e = rc ? PPCOpcode(ppc_logical<ppc_nor, RC1>) : PPCOpcode(ppc_logical<ppc_nor, RC0>); break;
+        case 284: e = rc ? PPCOpcode(ppc_logical<ppc_eqv, RC1>) : PPCOpcode(ppc_logical<ppc_eqv, RC0>); break;
+        case 316: e = rc ? PPCOpcode(ppc_logical<ppc_xor, RC1>) : PPCOpcode(ppc_logical<ppc_xor, RC0>); break;
+        case 412: e = rc ? PPCOpcode(ppc_logical<ppc_orc, RC1>) : PPCOpcode(ppc_logical<ppc_orc, RC0>); break;
+        case 444: e = rc ? PPCOpcode(ppc_logical<ppc_or, RC1>) : PPCOpcode(ppc_logical<ppc_or, RC0>); break;
+        case 476: e = rc ? PPCOpcode(ppc_logical<ppc_nand, RC1>) : PPCOpcode(ppc_logical<ppc_nand, RC0>); break;
+        case 792: e = rc ? PPCOpcode(ppc_sraw<RC1>) : PPCOpcode(ppc_sraw<RC0>); break;
+        case 824: e = rc ? PPCOpcode(ppc_srawi<RC1>) : PPCOpcode(ppc_srawi<RC0>); break;
+        case 922: e = rc ? PPCOpcode(ppc_exts<int16_t, RC1>) : PPCOpcode(ppc_exts<int16_t, RC0>); break;
+        case 954: e = rc ? PPCOpcode(ppc_exts<int8_t, RC1>) : PPCOpcode(ppc_exts<int8_t, RC0>); break;
+        case 26:  e = rc ? PPCOpcode(ppc_cntlzw<RC1>) : PPCOpcode(ppc_cntlzw<RC0>); break;
+        case 19:  e = ppc_mfcr; k = K_JSPR; break;
+        case 144: e = ppc_mtcrf; k = K_JSPR; break;
+        case 339: case 467: {
+            const uint32_t spr = ((op >> 6) & 0x3E0) | ra;
+            // LR/CTR/XER, and SPRs both handlers treat as plain storage
+            if (spr == SPR::LR || spr == SPR::CTR || spr == SPR::XER || spr == SPR::VRSAVE ||
+                (spr >= SPR::SPRG0 && spr <= SPR::SPRG3) || spr == SPR::SRR0 || spr == SPR::SRR1 ||
+                spr == SPR::DSISR || spr == SPR::DAR) {
+                e = xo == 339 ? ppc_mfspr : ppc_mtspr; k = K_JSPR; }
+        } break;
+        case 83:  e = ppc_mfmsr; k = K_JSPR; break;
+        case 371: { const uint32_t spr = ((op >> 6) & 0x3E0) | ra;
+                    if (spr == SPR::TBL_U || spr == SPR::TBU_U) { e = ppc_mftb; k = K_JLIGHT; } } break;
+        case 20:  e = ppc_lwarx; k = K_JATOM; break;
+        case 150: e = ppc_stwcx; k = K_JATOM; break;
+        case 23:  e = ppc_lzx<uint32_t>; k = K_JLOAD; break;
+        case 87:  e = ppc_lzx<uint8_t>; k = K_JLOAD; break;
+        case 279: e = ppc_lzx<uint16_t>; k = K_JLOAD; break;
+        case 343: e = ppc_lhax; k = K_JLOAD; break;
+        case 534: e = ppc_lwbrx; k = K_JLOAD; break;
+        case 790: e = ppc_lhbrx; k = K_JLOAD; break;
+        case 55:  if (upd_ld) { e = ppc_lzux<uint32_t>; k = K_JLOAD; } break;
+        case 119: if (upd_ld) { e = ppc_lzux<uint8_t>; k = K_JLOAD; } break;
+        case 311: if (upd_ld) { e = ppc_lzux<uint16_t>; k = K_JLOAD; } break;
+        case 375: if (upd_ld) { e = ppc_lhaux; k = K_JLOAD; } break;
+        case 151: e = ppc_stx<uint32_t>; k = K_JSTORE; break;
+        case 215: e = ppc_stx<uint8_t>; k = K_JSTORE; break;
+        case 407: e = ppc_stx<uint16_t>; k = K_JSTORE; break;
+        case 662: e = ppc_stwbrx; k = K_JSTORE; break;
+        case 918: e = ppc_sthbrx; k = K_JSTORE; break;
+        case 183: if (ra) { e = ppc_stux<uint32_t>; k = K_JSTORE; } break;
+        case 247: if (ra) { e = ppc_stux<uint8_t>; k = K_JSTORE; } break;
+        case 439: if (ra) { e = ppc_stux<uint16_t>; k = K_JSTORE; } break;
+        case 512: e = ppc_mcrxr; k = K_JSPR; break;
+        case 278: case 758: e = ppc_dcbt; k = K_JNOP; break;
+        case 246: e = ppc_dcbtst; k = K_JNOP; break;
+        case 54:  e = ppc_dcbst; k = K_JNOP; break;
+        case 86:  e = ppc_dcbf; k = K_JNOP; break;
+        case 598: e = ppc_sync; k = K_JNOP; break;
+        case 854: e = ppc_eieio; k = K_JNOP; break;
+#ifdef DPPC_ALTIVEC
+        case 342: e = altivec_dst; k = K_JNOP; break;
+        case 374: e = altivec_dstst; k = K_JNOP; break;
+        case 822: e = altivec_dss; k = K_JNOP; break;
+        case 6:   e = altivec_lvsl; k = K_JVEC; break;
+        case 38:  e = altivec_lvsr; k = K_JVEC; break;
+        case 71:  e = altivec_lvewx; k = K_JVEC; break;
+        case 103: e = altivec_lvx; k = K_JVEC; break;
+        case 359: e = altivec_lvxl; k = K_JVEC; break;
+        case 199: e = altivec_stvewx; k = K_JVEC; break;
+        case 231: e = altivec_stvx; k = K_JVEC; break;
+        case 487: e = altivec_stvxl; k = K_JVEC; break;
+#endif
+        case 535: e = ppc_lfsx; k = K_JFP; break;
+        case 599: e = ppc_lfdx; k = K_JFP; break;
+        case 663: e = ppc_stfsx; k = K_JFP; break;
+        case 727: e = ppc_stfdx; k = K_JFP; break;
+        }
+        break;
+    }
+    // Every other FP instruction (primaries 59 / 63: arithmetic, compares,
+    // conversions, FPSCR moves): the handlers in ppcfpopcodes.cpp use only
+    // FPRs, FPSCR and CR and never raise an exception.
+    if (!e && ((op >> 26) == 59 || (op >> 26) == 63) && x.fn != ppc_fpu_off && x.fn != ppc_illegalop)
+        return K_JLIGHT;
+    return (e && x.fn == e) ? k : uint8_t(K_CALL);
+}
+
+// Select an inline implementation only when the opcode table maps the
+// instruction to the exact handler being replicated (so alternative tables
+// and record/overflow forms keep their handlers).
+static void blk_classify(BlkEntry& x) {
+    const uint32_t op = x.op;
+    const PPCOpcode fn = x.fn;
+    const uint8_t r1 = (op >> 21) & 0x1F, r2 = (op >> 16) & 0x1F, r3 = (op >> 11) & 0x1F;
+    uint8_t k = K_CALL;
+    x.d = r1; x.a = r2; x.b = r3;
+    if (fn == ppc_addi<SHFT0>)                    k = r2 ? K_ADDI : K_LI;
+    else if (fn == ppc_addi<SHFT1>)               k = r2 ? K_ADDIS : K_LIS;
+    else if (fn == ppc_ori<SHFT0>)                k = K_ORI;
+    else if (fn == ppc_ori<SHFT1>)                k = K_ORIS;
+    else if (fn == ppc_rlwinm && !(op & 1)) {
+        k = K_RLWINM;
+        x.b = r3;  // shift amount
+        x.op = blk_rot_mask((op >> 6) & 0x1F, (op >> 1) & 0x1F);
+    }
+    else if (fn == ppc_cmpi)                      k = K_CMPI;
+    else if (fn == ppc_cmpli)                     k = K_CMPLI;
+    else if (fn == ppc_cmp)                       k = K_CMP;
+    else if (fn == ppc_cmpl)                      k = K_CMPL;
+    else if (fn == ppc_logical<ppc_or, RC0>)      k = K_OR;
+    else if (fn == ppc_add<CARRY0, RC0, OV0>)     k = K_ADD;
+    else if (fn == ppc_lz<uint32_t>)              k = K_LWZ;
+    else if (fn == ppc_lz<uint8_t>)               k = K_LBZ;
+    else if (fn == ppc_lz<uint16_t>)              k = K_LHZ;
+    else if (fn == ppc_st<uint32_t>)              k = K_STW;
+    else if (fn == ppc_st<uint8_t>)               k = K_STB;
+    else if (fn == ppc_st<uint16_t>)              k = K_STH;
+    else if (fn == ppc_bc<LK0, AA0>)              k = K_BC;
+    if (k == K_CMPI || k == K_CMPLI || k == K_CMP || k == K_CMPL)
+        x.d = (op >> 21) & 0x1C;  // crf_d * 4
+#if defined(__EMSCRIPTEN__)
+    if (k == K_CALL) k = blk_classify_ext(x);
+#endif
+    x.k = k;
+}
+
+#if defined(__EMSCRIPTEN__) && BLK_INLINE && !defined(BLK_JIT)
+#  define BLK_JIT 1
+#endif
+#if BLK_JIT
+#  include "ppcjit.inc"
+#else
+void jit_stats_dump() {}
+#endif
+
+static __attribute__((noinline)) void blk_decode(Blk& b, const uint8_t* pc_real,
+                                                 uintptr_t tag, uint32_t pc, uint32_t pgen) {
+    PPCOpcode* grabber = ppc_opcode_grabber;
+#if BLK_JIT
+    jit_release(b);
+    b.hits = 0;
+#endif
+    const unsigned max = std::min<unsigned>(BLK_MAX, (PPC_PAGE_SIZE - (pc & ~PPC_PAGE_MASK)) >> 2);
+    unsigned k = 0;
+    bool fp_sens = false;   // decodes differently with MSR[FP] clear
+    [[maybe_unused]] uint64_t jh = 0xcbf29ce484222325ull;
+    while (k < max) {
+        const uint32_t op = ppc_read_instruction(pc_real + 4 * k);
+        b.e[k].op = op;
+        b.e[k].fn = grabber[(op >> 15 & 0x1F800) | (op & 0x7FF)];
+        fp_sens |= OpcodeGrabberNoFPU[(op >> 15 & 0x1F800) | (op & 0x7FF)] == ppc_fpu_off;
+#if BLK_JIT
+        jh = (jh ^ op) * 0x100000001B3ull;
+        jh = (jh ^ uintptr_t(b.e[k].fn)) * 0x100000001B3ull;
+#endif
+#if BLK_INLINE
+        blk_classify(b.e[k]);
+#endif
+        k++;
+        if (blk_terminator(op))
+            break;
+    }
+    b.n = k;
+    std::memcpy(&b.raw0, pc_real, 4);
+    b.pgen = pgen;
+    b.tag = tag | (fp_sens ? blk_fp_cur() : 0);
+    b.hle = hle_loop_identify(pc, pc_real);
+#if BLK_JIT
+    b.jh = (jh ^ k) * 0x100000001B3ull;
+    jit_attach(b, pc_real, pc);
+#endif
+}
+
+template <ppc_time_type_t time_type>
+static __attribute__((noinline)) void ppc_exec_blocks()
+{
+    struct EmptyDummy {};
+    std::conditional_t<time_type == virt, FixedNanoseconds, EmptyDummy> event_deadline;
+    std::conditional_t<time_type == virt, FixedNanoseconds, EmptyDummy> instruction_period;
+    if constexpr (time_type == virt) {
+        event_deadline = 0;
+        instruction_period = g_instruction_period;
+    }
+// mirror for JIT regions
+#define BLK_SYNC_TIME() do { if constexpr (time_type == virt) { \
+        g_blk_event_deadline = event_deadline; g_blk_instr_period = instruction_period; } } while (0)
+    BLK_SYNC_TIME();
+    if (!g_blk_table)
+        g_blk_table = new Blk[1u << BLK_BITS]();
+    Blk* const table = g_blk_table;
+#if BLK_JIT
+    const bool jit_on = jit_enabled(), jit_tr = jit_trace().on, jit_vf = jit_verify_on();
+    if (jit_on) jit_set_flavor(time_type == real);
+#endif
+    uint32_t eb_start, eb_end = 0;
+    int& rt_poll_countdown = g_blk_rt_countdown;
+    rt_poll_countdown = RT_POLL_INSTRS;
+#ifdef __EMSCRIPTEN__
+    g_rt_last_reload = RT_POLL_INSTRS;   // re-entered after every exception longjmp
+#endif
+    uint8_t* pc_real = nullptr;
+    uint32_t pc_phys = 0;
+// primary ITLB hit inline (same result as mmu_translate_imem's fast path)
+#define BLK_TRANSLATE(ea) do { const uint32_t ea_ = (ea); \
+        const TLBEntry* const te_ = &pCurITLB1[(ea_ >> PPC_PAGE_SIZE_BITS) & (PPC_TLB1_SIZE - 1)]; \
+        if (te_->tag == (ea_ & PPC_PAGE_MASK)) [[likely]] { \
+            pc_real = (uint8_t*)(uintptr_t)(te_->host_va_offs_r + ea_); \
+            pc_phys = te_->phys_tag | (ea_ & 0xFFFUL); \
+        } else pc_real = mmu_translate_imem(ea_, &pc_phys); \
+        pg = &g_blk_pg_gen[(pc_phys >> 12) & 0xFFFF]; } while (0)
+    uint32_t* pg = g_blk_pg_gen;
+
+    while (power_on) {
+        if (ppc_state.pc >= eb_end) {
+            eb_start = ppc_state.pc;
+            eb_end = (eb_start & PPC_PAGE_MASK) + PPC_PAGE_SIZE - 1;
+            exec_flags = 0;
+            BLK_TRANSLATE(eb_start);
+        }
+
+        const uintptr_t tag = (uintptr_t)pc_real, fp_cur = blk_fp_cur();
+        // 2-way: a block lives at its hashed slot or at the neighbouring one
+        const uint32_t bidx = blk_index(tag);
+        Blk* bp = &table[bidx];
+        if (!blk_tag_match(bp->tag, tag, fp_cur)) [[unlikely]] {
+            Blk* const alt = &table[bidx ^ 1];
+            if (blk_tag_match(alt->tag, tag, fp_cur)) bp = alt;
+            else if (bp->tag) {
+                // both taken by other blocks: replace an empty or uncompiled
+                // one, else alternate
+                static uint32_t flip;
+                if (!alt->tag || (bp->jit && !alt->jit) || (!bp->jit == !alt->jit && (++flip & 1))) bp = alt;
+            }
+        }
+        Blk& b = *bp;
+        uint32_t raw0;
+        std::memcpy(&raw0, pc_real, 4);
+        const bool tag_ok = blk_tag_match(b.tag, tag, fp_cur);
+        if (!tag_ok || b.pgen != *pg || b.raw0 != raw0) [[unlikely]] {
+            BLK_STAT(st_decodes++;)
+#if BLK_JIT
+            if (g_jit_xs) [[unlikely]]
+                (!tag_ok ? (b.tag ? g_jx_dec_coll : g_jx_dec_new) : b.pgen != *pg ? g_jx_dec_pgen : g_jx_dec_raw)++;
+#endif
+            g_blk_pg_used[pg - g_blk_pg_gen] = 1;
+            blk_decode(b, pc_real, tag, ppc_state.pc, *pg);
+        }
+
+        const BlkEntry* e = b.e;
+        const unsigned n = b.n;
+        const uint32_t pc0 = ppc_state.pc;
+        unsigned i = 0;
+        [[maybe_unused]] bool xpage = false;   // a JIT region chain ended on another page
+        bool hle_ran = false;
+        if (b.hle) [[unlikely]] {
+            // head of a guest loop with a native equivalent: run as many
+            // passes as fit before the next event is due
+            uint32_t budget = 1U << 16;
+            uint64_t now = 0, period = 0;
+            if constexpr (time_type == virt) {
+                now = g_virt_time; period = instruction_period;
+                budget = g_virt_time < event_deadline ?
+                    uint32_t(std::min<uint64_t>((event_deadline - g_virt_time - 1) / instruction_period, 1U << 16)) : 0;
+            }
+            if (const uint32_t ran = hle_loop_run(b.hle, pc0, pc_real, budget, now, period)) {
+                // as if the block's first instruction had branched to the loop's exit
+                i = ran - 1;
+                exec_flags = EXEF_BRANCH;
+                hle_ran = true;
+#if BLK_JIT
+                g_jit_link_cell = nullptr;
+#endif
+            }
+        }
+        if (!hle_ran) [[likely]] {
+#if BLK_JIT
+        if (b.jit) [[likely]] {
+            if (uint32_t* const cell = g_jit_link_cell) {
+                // the exit that led here missed its link cell: point it at this region
+                g_jit_link_cell = nullptr;
+                cell[0] = pc0; cell[1] = uint32_t(uintptr_t(pc_real)) - b.jit_off; cell[2] = b.jit;
+                cell[3] = g_jit_link_epoch; cell[4] = pc0 - b.jit_off; cell[5] = b.jit_ent;
+                g_jit_link_fills++;
+            }
+            g_jit_stale = 0;
+            if (jit_vf) [[unlikely]]
+                i = jit_verify(b, pc0, pc_real);
+            else
+                i = reinterpret_cast<uint32_t (*)(uint32_t, uint32_t, uint32_t)>(uintptr_t(b.jit))(
+                    pc0 - b.jit_off, uint32_t(uintptr_t(pc_real)) - b.jit_off, b.jit_ent);
+            if (g_jit_xpage) { g_jit_xpage = 0; xpage = true; }
+        } else {
+        g_jit_link_cell = nullptr;
+        if (jit_on && !b.hle && ++b.hits == JIT_HOT)
+            jit_compile(b, pc_real, pc0);
+#endif
+#if BLK_INLINE
+        uint32_t* const gpr = ppc_state.gpr;
+#define BLK_SIMM  int32_t(int16_t(x.op))
+#define BLK_RA0   (x.a ? gpr[x.a] : 0)
+#define BLK_CMP(lt, gt) { const uint32_t c = (lt) ? 0x80000000UL : (gt) ? 0x40000000UL : 0x20000000UL; \
+            ppc_state.cr = (ppc_state.cr & ~(0xF0000000UL >> x.d)) | \
+                ((c + ((ppc_state.spr[SPR::XER] & XER::SO) >> 3)) >> x.d); }
+        for (;;) {
+            const BlkEntry& x = e[i];
+            switch (x.k) {
+            case K_LI:     gpr[x.d] = BLK_SIMM; break;
+            case K_ADDI:   gpr[x.d] = gpr[x.a] + BLK_SIMM; break;
+            case K_LIS:    gpr[x.d] = x.op << 16; break;
+            case K_ADDIS:  gpr[x.d] = gpr[x.a] + (x.op << 16); break;
+            case K_ORI:    gpr[x.a] = gpr[x.d] | (x.op & 0xFFFF); break;
+            case K_ORIS:   gpr[x.a] = gpr[x.d] | (x.op << 16); break;
+            case K_RLWINM: { const uint32_t v = gpr[x.d], sh = x.b;
+                gpr[x.a] = ((v << sh) | (v >> ((32 - sh) & 31))) & x.op; } break;
+            case K_OR:     gpr[x.a] = gpr[x.d] | gpr[x.b]; break;
+            case K_ADD:    gpr[x.d] = gpr[x.a] + gpr[x.b]; break;
+            case K_CMPI:   { const int32_t va = int32_t(gpr[x.a]), im = BLK_SIMM;
+                BLK_CMP(va < im, va > im) } break;
+            case K_CMPLI:  { const uint32_t va = gpr[x.a], im = x.op & 0xFFFF;
+                BLK_CMP(va < im, va > im) } break;
+            case K_CMP:    { const int32_t va = int32_t(gpr[x.a]), vb = int32_t(gpr[x.b]);
+                BLK_CMP(va < vb, va > vb) } break;
+            case K_CMPL:   { const uint32_t va = gpr[x.a], vb = gpr[x.b];
+                BLK_CMP(va < vb, va > vb) } break;
+            // memory ops: exceptions longjmp out; a device access may still
+            // raise an interrupt (exec_flags), so test it afterwards
+            case K_LWZ: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                gpr[x.d] = mmu_read_vmem<uint32_t>(x.op, ea); if (exec_flags) goto stop; } break;
+            case K_LBZ: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                gpr[x.d] = mmu_read_vmem<uint8_t>(x.op, ea); if (exec_flags) goto stop; } break;
+            case K_LHZ: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                gpr[x.d] = mmu_read_vmem<uint16_t>(x.op, ea); if (exec_flags) goto stop; } break;
+            case K_STW: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                mmu_write_vmem<uint32_t>(x.op, ea, gpr[x.d]); if (exec_flags) goto stop; } break;
+            case K_STB: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                mmu_write_vmem<uint8_t>(x.op, ea, uint8_t(gpr[x.d])); if (exec_flags) goto stop; } break;
+            case K_STH: { const uint32_t ea = BLK_RA0 + BLK_SIMM;
+                mmu_write_vmem<uint16_t>(x.op, ea, uint16_t(gpr[x.d])); if (exec_flags) goto stop; } break;
+            case K_BC: {  // bc (AA=0, LK=0); mirrors ppc_bc
+                const uint32_t bo = x.d, bi = x.a;
+                if (!(bo & 0x04))
+                    ppc_state.spr[SPR::CTR]--;
+                const bool ctr_ok = (bo & 0x04) || ((ppc_state.spr[SPR::CTR] != 0) == !(bo & 0x02));
+                const bool cnd_ok = (bo & 0x10) || (!(ppc_state.cr & (0x80000000UL >> bi)) == !(bo & 0x08));
+                if (ctr_ok && cnd_ok) {
+                    const int32_t bd = int32_t(int16_t(x.op & ~3U));
+                    ppc_next_instruction_address = uint32_t(ppc_state.pc + bd);
+                    if (bd && !disable_branch_folding)
+                        branch_folding();
+                    exec_flags = EXEF_BRANCH;
+                    goto stop;
+                }
+            } break;
+            default:
+                x.fn(x.op);
+                if (exec_flags) [[unlikely]]
+                    goto stop;
+            }
+            if (++i == n)
+                break;
+            ppc_state.pc = pc0 + (i << 2);
+        }
+    stop:
+#undef BLK_SIMM
+#undef BLK_RA0
+#undef BLK_CMP
+#else
+        for (;;) {
+            e[i].fn(e[i].op);
+            if (exec_flags) [[unlikely]]
+                break;
+            if (++i == n)
+                break;
+            ppc_state.pc = pc0 + (i << 2);
+        }
+#endif
+#if BLK_JIT
+        }
+#endif
+        }
+        // executed = i + 1 if stopped by exec_flags, else n (== i)
+        const unsigned done = exec_flags ? i + 1 : i;
+#if BLK_JIT
+        if (g_jit_xs) [[unlikely]] {
+            if (!b.jit) { g_jx_int++; g_jx_inth[b.hits < 100 ? 0 : b.hits < 1000 ? 1 : b.hits < 8000 ? 2 : 3]++; g_jx_inti += done; }
+            else {
+                if (!(++g_jx_jit & 0xFFFFFF)) jit_stats_dump();
+                if (!exec_flags) g_jx_fall++;
+                else if (exec_flags == EXEF_BRANCH)
+                    ((ppc_next_instruction_address & PPC_PAGE_MASK) == (eb_end & PPC_PAGE_MASK) ? g_jx_same : g_jx_cross)++;
+                else g_jx_other++;
+            }
+        }
+#endif
+        BLK_STAT(st_blocks++; st_instrs += done;)
+#if BLK_JIT
+        if (jit_tr) [[unlikely]]
+            jit_trace_block(pc0, done);
+#endif
+
+        if constexpr (time_type == virt) {
+            g_virt_time += instruction_period * done;
+            if (g_virt_time >= event_deadline || exec_timer.load(std::memory_order_relaxed)) [[unlikely]] {
+                event_deadline = process_events();
+                instruction_period = g_instruction_period;
+
+                BLK_SYNC_TIME();
+            }
+        }
+        if constexpr (time_type == real) {
+            if (exec_timer.load(std::memory_order_relaxed)) [[unlikely]] {
+                process_events_real();
+            } else if (g_rt_near_deadline) [[unlikely]] {
+                rt_poll_countdown -= done;
+                if (rt_poll_countdown <= 0) {
+#ifdef __EMSCRIPTEN__
+                    rt_poll_countdown = rt_adaptive_poll(rt_poll_countdown);
+#else
+                    rt_poll_countdown = RT_POLL_INSTRS;
+                    rt_clock_invalidate();
+                    if (get_virt_time_ns() >= g_rt_near_deadline)
+                        process_events_real();
+#endif
+                }
+            }
+        }
+
+        if (exec_flags) {
+            // ppc_state.pc is the last executed instruction; sync pc_real
+            pc_real += ppc_state.pc - pc0;
+            if ((exec_flags & EXEF_SLEEP) && !(exec_flags & EXEF_EXCEPTION)) [[unlikely]] {
+                const uint64_t idle_t0 = get_virt_time_ns();
+                while (power_on && (exec_flags & EXEF_SLEEP)) {
+                    if constexpr (time_type == virt) {
+                        event_deadline = process_events();
+                        instruction_period = g_instruction_period;
+                        BLK_SYNC_TIME();
+                    }
+                    if constexpr (time_type == real) {
+                        rt_clock_invalidate();
+                        process_events_real();
+                    }
+                    if (!(exec_flags & EXEF_SLEEP)) {
+                        break;
+                    }
+#ifdef __EMSCRIPTEN__
+                    if constexpr (time_type == real)
+                        rt_idle_nap();
+#endif
+                    if constexpr (time_type == virt) {
+                        if (event_deadline > g_virt_time) {
+                            g_sleep_skipped_ns += event_deadline - g_virt_time;
+                            if (g_paced.load(std::memory_order_relaxed))
+                                pace_nap((event_deadline - g_virt_time) >> VIRT_TIME_FRAC_BITS);
+                            g_virt_time = event_deadline;
+                        } else {
+                            g_virt_time += instruction_period;
+                        }
+                    }
+                }
+                g_rt_idle_ns += get_virt_time_ns() - idle_t0;
+            }
+            eb_start = ppc_next_instruction_address;
+            if (!(exec_flags & EXEF_RFI) && !xpage &&
+                (eb_start & PPC_PAGE_MASK) == (eb_end & PPC_PAGE_MASK)) {
+                INCPC((int)eb_start - (int)ppc_state.pc);
+            } else {
+                eb_end = (eb_start & PPC_PAGE_MASK) + PPC_PAGE_SIZE - 1;
+                BLK_TRANSLATE(eb_start);
+            }
+            ppc_state.pc = eb_start;
+            exec_flags = 0;
+        } else [[likely]] {
+            // ppc_state.pc is the last executed instruction (of the last
+            // block run, when a JIT region ran several)
+            const uint32_t np = ppc_state.pc + 4;
+            if (xpage) [[unlikely]]
+                eb_end = 0;   // retranslate at the top of the loop
+            else
+                INCPC(np - pc0);
+            ppc_state.pc = np;
+        }
+    }
+}
+
+
 // outer interpreter loop
 void ppc_exec()
 {
@@ -938,6 +2005,8 @@ void ppc_exec()
         ppc_state.pc = ppc_next_instruction_address;
     }
 
+    // evaluated after main() has applied --env options
+    static const bool g_use_blocks = getenv("DPPC_NO_BLOCKS") == nullptr;
     while (power_on) {
 #if SUPPORTS_PPC_LITTLE_ENDIAN_MODE
         if (ppc_state.is_LE)
@@ -948,10 +2017,32 @@ void ppc_exec()
         else
 #endif
         [[likely]] {
-            if (g_realtime)
+#ifdef __EMSCRIPTEN__
+            // wasm-opt ignores clang's noinline and would inline the hot loop
+            // into this setjmp function (whose calls Wasm SjLj wraps in
+            // exception handlers); an opaque call through a volatile pointer
+            // keeps the loop in its own function.
+            static void (*volatile inner_real)(uint32_t, uint32_t) = ppc_exec_inner<main, big_end, real>;
+            static void (*volatile inner_virt)(uint32_t, uint32_t) = ppc_exec_inner<main, big_end, virt>;
+            static void (*volatile blk_real)() = ppc_exec_blocks<real>;
+            static void (*volatile blk_virt)() = ppc_exec_blocks<virt>;
+            if (g_use_blocks)
+                (g_realtime ? blk_real : blk_virt)();
+            else if (g_realtime)
+                inner_real(0, 0);
+            else
+                inner_virt(0, 0);
+#else
+            if (g_use_blocks) {
+                if (g_realtime)
+                    ppc_exec_blocks<real>();
+                else
+                    ppc_exec_blocks<virt>();
+            } else if (g_realtime)
                 ppc_exec_inner<main, big_end, real>(0, 0);
             else
                 ppc_exec_inner<main, big_end, virt>(0, 0);
+#endif
         }
         if (!power_on && power_off_reason == po_exec_switch) [[unlikely]] {
             power_on = true;
@@ -977,6 +2068,7 @@ void ppc_exec_single()
         g_virt_time += g_instruction_period;
         process_events();
     } else {
+        rt_clock_invalidate();
         process_events_real();
     }
 
@@ -1176,7 +2268,7 @@ do { \
 #define OP4_ccccc10xxxx(subopcode, fn) \
 do { \
     for (uint32_t ccccc = 0; ccccc < 32; ccccc++) { \
-        OPr(4, (ccccc << 6) | (subopcode), fn); \
+        OPr(4, (ccccc << 6) | 0x20 | (subopcode), fn); \
     } \
 } while (0)
 
@@ -1444,6 +2536,8 @@ void initialize_ppc_opcode_table() {
     }
 
 #ifdef DPPC_ALTIVEC
+    if (is_altivec) {
+    OP31(758,    ppc_dcbt);     // dcba: 7400 implements it; a no-op is architecturally valid
     OP31(6,      altivec_lvsl);
     OP31(38,     altivec_lvsr);
     OP31(342,    altivec_dst); // dstt
@@ -1606,6 +2700,7 @@ void initialize_ppc_opcode_table() {
     OP4_xxxxx00xxxx(1856, altivec_vsubshs);
     OP4_xxxxx00xxxx(1920, altivec_vsubsws);
     OP4_xxxxx00xxxx(1928, altivec_vsumsws);
+    }
 #endif
 
     for (auto i = 0; i < opcodeGrabberSize; i++) {
@@ -1653,8 +2748,15 @@ void ppc_cpu_init(MemCtrlBase* mem_ctrl, const PPC_CPU_Config& config)
     std::memset(&ppc_state, 0, sizeof(ppc_state));
     set_host_rounding_mode(0);
 
-    ppc_state.spr[SPR::PVR] = config.version;
-    switch (config.version) {
+    // DPPC_PVR=<hex> overrides the machine's CPU model (testing hook, e.g. 000C0209 = MPC7400)
+    uint32_t version = config.version;
+    if (const char* pvr_env = getenv("DPPC_PVR")) {
+        version = (uint32_t)strtoul(pvr_env, nullptr, 16);
+        LOG_F(WARNING, "CPU PVR overridden: 0x%08X -> 0x%08X", config.version, version);
+    }
+
+    ppc_state.spr[SPR::PVR] = version;
+    switch (version) {
     case PPC_VER::MPC603EV:
     case PPC_VER::MPC750:
         ppc_state.spr[SPR::HID1] = get_cpu_pll_value(config) << 28;
@@ -1662,16 +2764,23 @@ void ppc_cpu_init(MemCtrlBase* mem_ctrl, const PPC_CPU_Config& config)
     default:
         break;
     }
-    is_601 = (config.version >> 16) == 1;
+    is_601 = (version >> 16) == 1;
+    is_altivec = ppc_ver_has_altivec(version);
+    if (is_altivec) {
+        ppc_state.vscr = VSCR::NJ; // reset value per the MPC7400 manual
+        ppc_state.spr[SPR::L2CR] = 0;
+    }
     include_601 = config.include_601;
     ppc_pow_mode = PPCPowMode::None;
     ppc_pow_hid0_mask = 0;
 
-    switch (config.version) {
+    switch (version) {
     case PPC_VER::MPC603:
     case PPC_VER::MPC603E:
     case PPC_VER::MPC603EV:
     case PPC_VER::MPC750:
+    case PPC_VER::MPC7400:
+    case PPC_VER::MPC7410:
         // 603/7xx enter power-saving modes through HID0 doze/nap/sleep
         // bits selected before MSR[POW] is set.
         ppc_pow_mode = PPCPowMode::HID0;

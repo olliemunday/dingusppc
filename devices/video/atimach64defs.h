@@ -39,6 +39,8 @@ enum {
     ATI_PIX_FMT_RGB565    = 4,
     ATI_PIX_FMT_RGB888    = 5,
     ATI_PIX_FMT_ARGB8888  = 6,
+    ATI_PIX_FMT_VYUY422   = 11, // scaler source only: U Y0 V Y1
+    ATI_PIX_FMT_YVYU422   = 12, // scaler source only: Y0 U Y1 V
 };
 
 /* Draw engine data-path values. */
@@ -47,6 +49,7 @@ enum {
     ATI_DP_COLOR_SRC_FRGD_CLR = 1,
     ATI_DP_COLOR_SRC_HOST     = 2,
     ATI_DP_COLOR_SRC_BLIT     = 3,
+    ATI_DP_COLOR_SRC_SCALER   = 5, // front-end scaler / 3D pipeline
     ATI_DP_MONO_SRC_ALWAYS_1  = 0,
     ATI_DP_MIX_SRC            = 7,
     ATI_SRC_TRAJ_UNBOUNDED    = 0,

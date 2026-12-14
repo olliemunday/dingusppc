@@ -68,6 +68,8 @@ public:
     // Update the host framebuffer display. If the display adapter does its own
     // dirty tracking, fb_known_to_be_changed will be set to true, so that the
     // implementation can take that into account.
+    // A null convert_fb_cb means the guest framebuffer is unchanged since the
+    // last update: the previous texture contents are presented again.
     void update(std::function<void(uint8_t *dst_buf, int dst_pitch)> convert_fb_cb,
                 std::function<void(uint8_t *dst_buf, int dst_pitch)> cursor_ovl_cb,
                 bool do_render_hw_cursor, int cursor_x, int cursor_y,
@@ -77,6 +79,15 @@ public:
     // normal update() call is not happening. Allows implementations that need
     // to do per-frame bookkeeping to still do that.
     void update_skipped();
+
+    // True when a headless screenshot (DPPC_SHOT) is due on the next update.
+    static bool shot_pending();
+
+    // Rows [dirty_y0, dirty_y1) of the guest frame that changed since the
+    // previous update, set by the video controller before update(). Backends
+    // may use it to upload only that band; the default covers everything.
+    int dirty_y0 = 0;
+    int dirty_y1 = 1 << 30;
 
     void handle_events(const WindowEvent& wnd_event);
     void disp_setup_hw_cursor(std::function<void(uint8_t *dst_buf, int dst_pitch)> vidc_draw_hw_cursor,

@@ -60,8 +60,43 @@ if (EMSCRIPTEN)
     message(STATUS "Targeting Emscripten")
     # loguru tries to include excinfo.h, which is not available under Emscripten.
     add_compile_definitions(LOGURU_STACKTRACES=0)
+    # LTO matches the Infinite Mac build; Emscripten 3.1.x has a libc LTO
+    # link bug ("attempt to add bitcode file after LTO"), so it is optional.
+    option(DPPC_WASM_LTO "Use LTO for the Emscripten build" ON)
+    if (DPPC_WASM_LTO)
+        add_compile_options(-flto)
+        add_link_options(-flto)
+    endif()
+    # Native Wasm exception handling: the debugger/HLE translation path uses
+    # throw/catch (disabled by default under Emscripten, where it aborts), and
+    # Wasm-native longjmp avoids the JS invoke_* trampolines of the default.
+    # Post-MVP features every current browser supports: memory.copy/fill for
+    # memcpy/memset, non-trapping float->int, SIMD for auto-vectorization.
+    option(DPPC_WASM_FEATURES "Enable bulk-memory/nontrapping-fptoint/simd128" ON)
+    if (DPPC_WASM_FEATURES)
+        add_compile_options(-mbulk-memory -mnontrapping-fptoint -msimd128)
+        add_link_options(-mbulk-memory -mnontrapping-fptoint -msimd128)
+    endif()
+    # Debug info for the final link. Measured: --profiling-funcs instead of
+    # a source map gives no speedup (53.3 s vs ~52 s deterministic bench).
+    set(DPPC_WASM_DEBUG_LINK_FLAGS "-gsource-map -g2" CACHE STRING
+        "Debug flags for the Emscripten link (e.g. -gsource-map -g2)")
+    option(DPPC_WASM_EH "Use native Wasm exceptions and longjmp" ON)
+    if (DPPC_WASM_EH)
+        add_compile_options(-fwasm-exceptions -sSUPPORT_LONGJMP=wasm)
+        add_link_options(-fwasm-exceptions -sSUPPORT_LONGJMP=wasm)
+    endif()
 endif()
 add_compile_definitions(LOGURU_VERBOSE_SCOPE_ENDINGS=0)
+add_compile_definitions(DPPC_ALTIVEC)
+
+# Hidden symbol visibility lets the compiler bind/inline hot cross-TU calls
+# (e.g. mmu_read_vmem) directly instead of via dyld stubs (~1.3% faster boot).
+if (NOT WIN32)
+    set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+    set(CMAKE_C_VISIBILITY_PRESET hidden)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+endif()
 
 option(DPPC_BUILD_PPC_TESTS  "Build PowerPC tests" OFF)
 option(DPPC_BUILD_BENCHMARKS "Build benchmarking programs" OFF)
@@ -264,13 +299,25 @@ if (WIN32)
 elseif (EMSCRIPTEN)
     target_link_libraries(dingusppc PRIVATE
                                     ${CMAKE_DL_LIBS} ${CMAKE_THREAD_LIBS_INIT}
-                                    "-gsource-map"
-                                    # 256 MB max for emulated Mac RAM, plus 32 MB of emulator overhead
-                                    "-s INITIAL_MEMORY=301989888"
+                                    "-lexports.js"
+                                    ${DPPC_WASM_DEBUG_LINK_FLAGS}
+                                    # 256 MB max for emulated Mac RAM, times 2
+                                    # in case we need to restart (and heap
+                                    # fragmentation prevents us from getting the
+                                    # same area), plus 32 MB of emulator overhead.
+                                    # (Link flags follow mihaip/dingusppc, the
+                                    # Infinite Mac port.)
+                                    "-s INITIAL_MEMORY=570425344"
+                                    "-s ALLOW_MEMORY_GROWTH=1"
+                                    "-s ALLOW_TABLE_GROWTH=1"
+                                    "-s MAXIMUM_MEMORY=2147483648"
+                                    "-s EXIT_RUNTIME=1"
                                     "-s MODULARIZE"
                                     "-s EXPORT_ES6"
                                     "-s EXPORT_NAME=emulator"
-                                    "-s 'EXTRA_EXPORTED_RUNTIME_METHODS=[\"FS\"]'")
+                                    "-s 'EXPORTED_RUNTIME_METHODS=[\"FS\",\"HEAPU8\"]'"
+                                    "-s 'EXPORTED_FUNCTIONS=[\"_malloc\",\"_free\",\"_main\"]'"
+                                    "-s ENVIRONMENT=worker")
 else()
     target_link_libraries(dingusppc PRIVATE SDL3::SDL3 cubeb
                                     ${CMAKE_DL_LIBS} ${CMAKE_THREAD_LIBS_INIT})

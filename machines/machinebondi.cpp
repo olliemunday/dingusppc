@@ -80,9 +80,17 @@ int MachineBondi::initialize(const std::string &id) {
     uint64_t timebase_freq = bus_freq / 4;
     uint64_t core_freq     = bus_freq * 7 / 2; // 233.87 MHz (CPU PLL ratio of 3.5)
 
-    // initialize virtual CPU and request MPC750 CPU aka G3
+    // initialize virtual CPU: MPC750 (G3) by default, optionally an
+    // MPC7400/7410 (G4 with AltiVec) for running G4-only software
+    std::string cpu = GET_STR_PROP("cpu");
+    uint32_t cpu_version = PPC_VER::MPC750;
+    if (cpu == "7400")
+        cpu_version = PPC_VER::MPC7400;
+    else if (cpu == "7410")
+        cpu_version = PPC_VER::MPC7410;
+
     ppc_cpu_init(grackle_obj, {
-        .version = PPC_VER::MPC750,
+        .version = cpu_version,
         .timebase_freq_hz = timebase_freq,
         .bus_freq_hz = bus_freq,
         .core_freq_hz = core_freq,
@@ -96,11 +104,12 @@ static const PropMap name ## _settings = { \
     {"rambank1_size", new IntProperty(128, std::vector<uint32_t>({0, 8, 16, 32, 64, 128, 256, 512, 1024}))}, \
     {"rambank2_size", new IntProperty(128, std::vector<uint32_t>({0, 8, 16, 32, 64, 128, 256, 512, 1024}))}, \
     {"emmo", new BinProperty(0)}, \
+    {"cpu", new StrProperty("750", std::vector<std::string>({"750", "7400", "7410"}))}, \
     {"hdd_config", new StrProperty("Ide0/@0")}, \
     {"cdr_config", new StrProperty("Ide1/@0")}, \
     {"pci_GPU", new StrProperty( #gpu )}, \
     {"pci_dev_max", new IntProperty(0xF, 0, 0x1F)}, \
-    {"GrackleBondi/@12/@0 mon_id", new StrProperty("MacColor21in")}, \
+    {"GrackleBondi/@12/@0 mon_id", new StrProperty("7")}, /* no sense lines: built-in display uses DDC */ \
     {"GrackleBondi/@12/@0 edid", new StrProperty( \
         "00ffffffffffff000610019d01010101" \
         "00080101081b1428e866e99c574c9626" \

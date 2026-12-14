@@ -28,6 +28,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <cinttypes>
 #include <functional>
+#include <string>
 
 /** CD/DVD drive read/write capabilities. */
 enum CdDriveCapabilities : uint8_t {
@@ -75,6 +76,7 @@ constexpr auto LEAD_OUT_TRK_NUM = 0xAA;
 constexpr auto CDR_STD_DATA_SIZE = 2048;
 
 class CdromImageEvent;
+class CdromTrayEvent;
 
 class CdromDrive : public BlockStorageDevice {
 public:
@@ -86,8 +88,20 @@ public:
     bool insert_image(const std::string& filename);
     bool eject_image();
 
+    // Disc tray. While it is open the drive has no disc to read.
+    bool tray_is_open() const { return this->tray_open; }
+    void open_tray();    // ejects the disc, if any
+    void close_tray();
+    /** The eject button (on the drive or the keyboard): opens the tray, or closes it if open.
+        Does nothing while the guest has locked the drive (a mounted disc). */
+    void press_eject_button();
+
+    /** Told whenever any drive's tray opens (true) or closes (false), e.g. to animate it. */
+    static std::function<void(bool)> tray_listener;
+
 protected:
     void insert_image_event_handler(CdromImageEvent& event);
+    void tray_event_handler(CdromTrayEvent& event);
     bool consume_media_change();
 
     uint8_t hex_to_bcd(const uint8_t val);
@@ -108,6 +122,7 @@ protected:
     uint8_t  sw_eject_sup = 1;   // drive supports ejecting via SW
     uint8_t  drive_locked = 0;   // 1 - drive is currently locked
     bool     media_change_pending = false; // pending guest notification
+    bool     tray_open    = false;
     uint8_t  prevent_jump = 0;   // prevent jumper not present
     uint8_t  more_support = 0;
     uint16_t max_rd_speed = 706; // defaults to 4x

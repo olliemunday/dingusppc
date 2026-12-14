@@ -786,6 +786,18 @@ void ViaCuda::autopoll_handler() {
     // means an active byte transfer is in progress in either direction.
     // The real Cuda is single-threaded and would never enter its idle
     // loop during a transaction.
+    // DEBUG(input-stall): count consecutive passes where ADB input cannot flow and log once
+    // per ~5 s of passes. Remove once the dead keyboard/mouse bug is found.
+    static uint32_t stall_passes = 0;
+    if (!this->old_tip || !this->autopoll_enabled) {
+        if (++stall_passes % 20000 == 0)
+            LOG_F(INFO, "Cuda[stall]: %u passes, tip=%d autopoll=%d treq=%d sync=%d in_count=%d",
+                  stall_passes, this->old_tip, (int)this->autopoll_enabled, this->treq,
+                  (int)this->is_sync_state, (int)this->in_count);
+    } else {
+        stall_passes = 0;
+    }
+
     if (!this->old_tip) {
         return;
     }
@@ -794,7 +806,8 @@ void ViaCuda::autopoll_handler() {
 
     if (poll_command) {
         if (!this->old_tip || !this->treq) {
-            LOG_F(WARNING, "Cuda transaction probably in progress");
+            LOG_F(WARNING, "Cuda transaction probably in progress (treq=%d, sr_timer=%d, treq_timer=%d)",
+                  this->treq, (int)this->sr_timer.active, (int)this->treq_timer.active);
         }
 
         this->adb_snoop_keyboard(poll_command, this->adb_bus_obj->get_output_buf(),
@@ -867,6 +880,8 @@ void ViaCuda::autopoll_handler() {
 
 void ViaCuda::disable_async_packets() {
     // disable autopolling of ADB devices
+    if (this->autopoll_enabled)
+        LOG_F(INFO, "Cuda: autopoll disabled by leaving sync state");
     this->autopoll_enabled              = false;
     this->do_post_keyboard_state_events = false;
 

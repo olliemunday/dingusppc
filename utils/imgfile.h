@@ -42,6 +42,9 @@ public:
 
     uint64_t read(void* buf, uint64_t offset, uint64_t length) const;
     uint64_t write(const void* buf, uint64_t offset, uint64_t length);
+    // Whether offset..offset+length can be read or written now without waiting (a disk streamed over the network
+    // may not be here yet: it is being fetched). False: try again shortly. Local images are always ready.
+    bool ready(uint64_t offset, uint64_t length) const;
 private:
     class Impl; // Holds private fields
     std::unique_ptr<Impl> impl;

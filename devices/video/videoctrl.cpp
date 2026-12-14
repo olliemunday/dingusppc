@@ -26,6 +26,10 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #include <devices/common/hwinterrupt.h>
 #include <devices/video/displayid.h>
 #include <devices/video/videoctrl.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <devices/memctrl/memctrlbase.h>
 
 #include <cinttypes>
@@ -52,6 +56,7 @@ void VideoCtrlBase::handle_events(const WindowEvent& wnd_event) {
 void VideoCtrlBase::create_display_window(int width, int height)
 {
     bool is_initialization = this->display.configure(width, height);
+    this->fb_shadow.clear();
     if (is_initialization) {
         this->blank_on = true; // TODO: should be true!
         this->blank_display();
@@ -63,12 +68,20 @@ void VideoCtrlBase::create_display_window(int width, int height)
 
 void VideoCtrlBase::blank_display() {
     this->display.blank();
+    this->fb_shadow.clear();
 }
 
 void VideoCtrlBase::update_screen()
 {
+    if (std::getenv("DPPC_SHOT")) {
+        static unsigned n = 0;
+        if ((n++ % 600) == 0)
+            LOG_F(WARNING, "headless: update_screen #%u blank=%d draw_fb=%d %dx%d",
+                  n, this->blank_on, this->draw_fb, this->active_width, this->active_height);
+    }
     if (this->blank_on) {
         this->display.blank();
+        this->fb_shadow.clear(); // host copy is gone: full redraw on unblank
         return;
     }
 
@@ -78,18 +91,127 @@ void VideoCtrlBase::update_screen()
         this->vidc_get_cursor_position(cursor_x, cursor_y);
     }
 
-    if (this->draw_fb) {
+    // Headless screenshots (DPPC_SHOT) need a periodic full redraw.
+    static const bool force_draw = std::getenv("DPPC_SHOT") != nullptr;
+    // Adapters without dynamic tracking rely on the shadow compare below, so
+    // they are checked every frame.
+    if (this->draw_fb || force_draw || !this->draw_fb_is_dynamic) {
         if (this->vidc_cursor_on && this->cursor_dirty) {
             this->vidc_setup_hw_cursor();
             this->cursor_dirty = false;
         }
-        this->display.update(
-            this->convert_fb_cb, this->cursor_ovl_cb,
-            this->vidc_cursor_on, cursor_x, cursor_y,
-            this->draw_fb_is_dynamic);
+        // Adapters without their own dirty tracking: compare the guest
+        // framebuffer with the last converted copy and only convert/upload
+        // when it changed. A software cursor overlay is drawn into the
+        // texture, so frames with one are always converted.
+        bool convert = true;
+        this->display.dirty_y0 = 0;
+        this->display.dirty_y1 = 1 << 30;
+        if (!this->draw_fb_is_dynamic && this->cursor_ovl_cb == nullptr &&
+            this->fb_ptr != nullptr && !Display::shot_pending())
+            convert = this->fb_contents_changed();
+#ifdef __EMSCRIPTEN__
+        // The JS backend keeps its converted frame between updates, so only
+        // the changed band of rows needs converting.
+        if (convert && this->convert_fb_cb && this->fb_ptr &&
+            (this->display.dirty_y0 > 0 || this->display.dirty_y1 < this->active_height)) {
+            int y0 = this->display.dirty_y0, y1 = this->display.dirty_y1;
+            auto band_cb = [this, y0, y1](uint8_t *dst_buf, int dst_pitch) {
+                uint8_t* saved_ptr = this->fb_ptr;
+                int saved_height   = this->active_height;
+                this->fb_ptr        = saved_ptr + (size_t)y0 * this->fb_pitch;
+                this->active_height = y1 - y0;
+                this->convert_fb_cb(dst_buf + (size_t)y0 * dst_pitch, dst_pitch);
+                this->fb_ptr        = saved_ptr;
+                this->active_height = saved_height;
+            };
+            this->display.update(
+                band_cb, this->cursor_ovl_cb,
+                this->vidc_cursor_on, cursor_x, cursor_y,
+                this->draw_fb_is_dynamic);
+        } else
+#endif
+        if (convert) {
+            this->display.update(
+                this->convert_fb_cb, this->cursor_ovl_cb,
+                this->vidc_cursor_on, cursor_x, cursor_y,
+                this->draw_fb_is_dynamic);
+        } else {
+            this->display.update(
+                nullptr, nullptr,
+                this->vidc_cursor_on, cursor_x, cursor_y,
+                this->draw_fb_is_dynamic);
+        }
     } else if (this->draw_fb_is_dynamic) {
         this->display.update_skipped();
     }
+}
+
+// Equality test for guest framebuffer rows. Wasm's memcmp is a byte loop,
+// so compare in 64-bit words there.
+static inline bool fb_rows_equal(const uint8_t* a, const uint8_t* b, size_t n) {
+#ifdef __EMSCRIPTEN__
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+        std::memcpy(&a0, a + i, 8);      std::memcpy(&b0, b + i, 8);
+        std::memcpy(&a1, a + i + 8, 8);  std::memcpy(&b1, b + i + 8, 8);
+        std::memcpy(&a2, a + i + 16, 8); std::memcpy(&b2, b + i + 16, 8);
+        std::memcpy(&a3, a + i + 24, 8); std::memcpy(&b3, b + i + 24, 8);
+        if ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3))
+            return false;
+    }
+    for (; i < n; i++)
+        if (a[i] != b[i])
+            return false;
+    return true;
+#else
+    return std::memcmp(a, b, n) == 0;
+#endif
+}
+
+bool VideoCtrlBase::fb_contents_changed() {
+    size_t pitch = (size_t)this->fb_pitch;
+    int    height = this->active_height;
+    size_t len = (size_t)height * pitch;
+    if (this->fb_pitch <= 0 || height <= 0)
+        return true;
+
+    // Anything that affects conversion, plus a periodic refresh (about once
+    // a second at 60 Hz) as a safety net for state not tracked here.
+    if (this->fb_shadow.size() != len || this->shadow_fb_ptr != this->fb_ptr ||
+        this->shadow_depth != this->pixel_depth ||
+        this->shadow_format != this->pixel_format ||
+        std::memcmp(this->pal_shadow, this->palette, sizeof(this->palette)) ||
+        ++this->frames_since_convert >= 60) {
+        this->fb_shadow.resize(len);
+        std::memcpy(this->fb_shadow.data(), this->fb_ptr, len);
+        std::memcpy(this->pal_shadow, this->palette, sizeof(this->palette));
+        this->shadow_fb_ptr = this->fb_ptr;
+        this->shadow_depth  = this->pixel_depth;
+        this->shadow_format = this->pixel_format;
+        this->frames_since_convert = 0;
+        return true;
+    }
+
+    // Find the band of rows that changed: first from the top, last from the
+    // bottom. Unchanged frames cost one compare pass and no copy.
+    const uint8_t* cur = this->fb_ptr;
+    uint8_t*       shd = this->fb_shadow.data();
+    int y0 = 0;
+    while (y0 < height && fb_rows_equal(cur + y0 * pitch, shd + y0 * pitch, pitch))
+        y0++;
+    if (y0 == height)
+        return false;
+    int y1 = height;
+    while (y1 > y0 + 1 &&
+           fb_rows_equal(cur + (y1 - 1) * pitch, shd + (y1 - 1) * pitch, pitch))
+        y1--;
+
+    std::memcpy(shd + y0 * pitch, cur + y0 * pitch, (size_t)(y1 - y0) * pitch);
+    this->display.dirty_y0 = y0;
+    this->display.dirty_y1 = y1;
+    return true;
 }
 
 void VideoCtrlBase::set_draw_fb() {
@@ -106,8 +228,27 @@ void VideoCtrlBase::set_cursor_enable(bool enable) {
 
 void VideoCtrlBase::start_refresh_task() {
     this->display.configure(this->active_width, this->active_height);
+    this->fb_shadow.clear();
 
-    uint64_t refresh_interval = static_cast<uint64_t>(1.0f / this->refresh_rate * NS_PER_SEC + 0.5);
+    // DPPC_REFRESH_HZ=<n>: run the refresh task (VBL interrupt + host screen
+    // update) at least n times a second, whatever the guest programmed. Mac
+    // OS X picks VESA 800x600 at 56 Hz on the emulated iMac monitor, which
+    // caps on-screen animation at 56 frames a second.
+    // The host screen is still updated at most ~60 times a second
+    // (DPPC_SCREEN_HZ), every other tick at 120 Hz.
+    float task_rate = this->refresh_rate;
+    if (const char* e = getenv("DPPC_REFRESH_HZ"))
+        task_rate = std::max(task_rate, strtof(e, nullptr));
+#ifdef __EMSCRIPTEN__
+    else   // browser build default: measured Dock magnification 44 -> 50 frames/s
+        task_rate = std::max(task_rate, 120.0f);
+#endif
+    const char* se = getenv("DPPC_SCREEN_HZ");
+    const float screen_hz = se ? strtof(se, nullptr) : 60.0f;
+    // a little under one screen period, so timer jitter does not skip a slot
+    const uint64_t min_update_gap = static_cast<uint64_t>(0.9f / screen_hz * NS_PER_SEC);
+    uint64_t refresh_interval = static_cast<uint64_t>(1.0f / task_rate * NS_PER_SEC + 0.5);
+    fprintf(stderr, "VIDEO refresh task: %dx%d at %.2f Hz (guest mode %.2f Hz)\n", this->active_width, this->active_height, (double)task_rate, (double)this->refresh_rate);
     if (this->vert_blank == 0) {
         LOG_F(ERROR, "Vertical blank is 0. Using 25 instead.");
         this->vert_blank = 25;
@@ -118,7 +259,7 @@ void VideoCtrlBase::start_refresh_task() {
     TimerManager::get_instance()->add_cyclic_timer(
         this->refresh_timer,
         refresh_interval,
-        [this, vbl_duration](uint64_t timeout_ns, uint64_t) {
+        [this, vbl_duration, min_update_gap](uint64_t timeout_ns, uint64_t) {
             this->frame_start_time = timeout_ns;
             this->vbl_cb(1); // assert VBL interrupt
 
@@ -133,7 +274,10 @@ void VideoCtrlBase::start_refresh_task() {
                 }
             );
 
-            this->update_screen();
+            if (timeout_ns - this->last_screen_update_ns >= min_update_gap) {
+                this->last_screen_update_ns = timeout_ns;
+                this->update_screen();
+            }
         }
     );
 }

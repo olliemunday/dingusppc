@@ -122,6 +122,27 @@ bool AtaHardDisk::is_ready_for_machine() {
     return this->img_size;
 }
 
+// How often a command whose data is still being fetched checks again (emulated time).
+#define MEDIA_WAIT_NS USECS_TO_NSECS(500)
+
+bool AtaHardDisk::media_ready(uint32_t sec_count, bool lba48) {
+    if (sec_count == 0)
+        sec_count = lba48 ? 65536 : 256;
+    uint64_t offset = this->get_lba(lba48) * ATA_HD_SEC_SIZE;
+    if (hdd_img.ready(offset, uint64_t(sec_count) * ATA_HD_SEC_SIZE))
+        return true;
+    // Busy until it is: the guest's driver sees a slow drive, not a frozen machine.
+    TimerManager::get_instance()->add_oneshot_timer(this->media_wait_timer, MEDIA_WAIT_NS,
+        [this](uint64_t, uint64_t) { this->perform_command(); });
+    return false;
+}
+
+void AtaHardDisk::device_reset(bool is_soft_reset) {
+    if (this->media_wait_timer.active)
+        TimerManager::get_instance()->cancel_timer(this->media_wait_timer);
+    AtaBaseDevice::device_reset(is_soft_reset);
+}
+
 int AtaHardDisk::perform_command() {
 
     LOG_F(ATA_COMMAND, "%s: running ATA command 0x%X", this->get_name_and_unit_address().c_str(), this->r_command);
@@ -168,6 +189,8 @@ int AtaHardDisk::perform_command() {
     case READ_DMA:
     case READ_DMA_NR: {
             uint32_t sec_count = this->r_sect_count | (lba48 ? (this->r_countx << 8) : 0);
+            if (!this->media_ready(sec_count, lba48))
+                break;   // BSY stays set
             if (sec_count == 0)
                 sec_count = lba48 ? 65536 : 256;
             int      xfer_size = sec_count * ATA_HD_SEC_SIZE;
@@ -235,6 +258,8 @@ int AtaHardDisk::perform_command() {
     case WRITE_DMA:
     case WRITE_DMA_NR: {
             uint32_t sec_count = this->r_sect_count | (lba48 ? (this->r_countx << 8) : 0);
+            if (!this->media_ready(sec_count, lba48))
+                break;   // BSY stays set (a partial chunk write reads the chunk first)
             if (sec_count == 0)
                 sec_count = lba48 ? 65536 : 256;
             uint32_t xfer_size = sec_count * ATA_HD_SEC_SIZE;

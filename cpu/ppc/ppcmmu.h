@@ -26,6 +26,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include <cinttypes>
 #include <functional>
+#include <core/memaccess.h>
 
 class MMIODevice;
 
@@ -106,16 +107,100 @@ extern uint8_t CurDTLBMode;
 extern void mmu_change_mode(void);
 extern void mmu_pat_ctx_changed();
 extern void tlb_flush_all_pat();
+extern void mmu_flush_all_tlbs();
 extern void mmu_dcbz(uint32_t opcode, uint32_t guest_va);
 
 extern uint64_t mem_read_dbg(uint32_t virt_addr, uint32_t size);
 extern void mem_write_dbg(uint32_t virt_addr, uint64_t value, int size);
 uint8_t *mmu_translate_imem(uint32_t vaddr, uint32_t *paddr = nullptr);
 bool mmu_translate_dbg(uint32_t guest_va, uint32_t &guest_pa, int is_write = 0);
+bool mmu_translate_hle(uint32_t guest_va, uint32_t &guest_pa, bool is_write);
+
+struct AddressMapEntry;
+
+enum TLBFlags : uint16_t {
+    PAGE_MEM      = 1 << 0, // memory page backed by host memory
+    PAGE_IO       = 1 << 1, // memory mapped I/O page
+    PAGE_NOPHYS   = 1 << 2, // no physical storage for this page (unmapped)
+    TLBE_FROM_BAT = 1 << 3, // TLB entry has been translated with BAT
+    TLBE_FROM_PAT = 1 << 4, // TLB entry has been translated with PAT
+    PAGE_WRITABLE = 1 << 5, // page is writable
+    PTE_SET_C     = 1 << 6, // tells if C bit of the PTE needs to be updated
+    TLBE_CTX_TRACKED = 1 << 7, // entry pointer is in gTrackedIEntries or gTrackedDEntries
+};
+
+constexpr uint16_t TLBE_FROM_TRANSLATION =
+    TLBFlags::TLBE_FROM_BAT | TLBFlags::TLBE_FROM_PAT;
+
+typedef struct TLBEntry {
+    uint32_t    tag;
+    uint16_t    flags;
+    uint16_t    lru_bits;
+    union {
+        struct { // for memory pages
+            int64_t host_va_offs_r;
+            int64_t host_va_offs_w;
+        };
+        struct { // for MMIO pages
+            AddressMapEntry*    rgn_desc;
+            int64_t             dev_base_va;
+        };
+    };
+    uint32_t phys_tag;
+    uint32_t reserved;
+} TLBEntry;
+
+constexpr uint32_t PPC_TLB1_SIZE = 4096;
+extern TLBEntry *pCurDTLB1; // current primary DTLB
 
 template <class T>
-extern T mmu_read_vmem(uint32_t opcode, uint32_t guest_va);
+extern T mmu_read_vmem_slow(uint32_t opcode, uint32_t guest_va);
 template <class T>
-extern void mmu_write_vmem(uint32_t opcode, uint32_t guest_va, T value);
+extern void mmu_write_vmem_slow(uint32_t opcode, uint32_t guest_va, T value);
+
+// Fast-path hit test. Wasm loads/stores take any alignment, so there the
+// test is "the access's last byte is in this entry's page" (an access that
+// crosses into the next page compares against that page's tag, which this
+// direct-mapped entry cannot hold). Elsewhere only aligned accesses hit.
+#ifdef __EMSCRIPTEN__
+#define MMU_FAST_HIT(e, va, T) ((e)->tag == (((va) + uint32_t(sizeof(T) - 1)) & PPC_PAGE_MASK))
+#else
+#define MMU_FAST_HIT(e, va, T) ((e)->tag == ((va) & PPC_PAGE_MASK) && !((va) & (sizeof(T) - 1)))
+#endif
+
+// Inline fast path: aligned access to a page in the primary DTLB (always
+// host memory; MMIO pages are never promoted there). Everything else,
+// including the write-protection and PTE.C checks, takes the full path.
+template <class T>
+inline T mmu_read_vmem(uint32_t opcode, uint32_t guest_va) {
+#if !SUPPORTS_PPC_LITTLE_ENDIAN_MODE && !SUPPORTS_MEMORY_CTRL_ENDIAN_MODE
+    const TLBEntry *e = &pCurDTLB1[(guest_va >> PPC_PAGE_SIZE_BITS) & (PPC_TLB1_SIZE - 1)];
+    if (MMU_FAST_HIT(e, guest_va, T)) [[likely]] {
+        const uint8_t *p = (const uint8_t *)(e->host_va_offs_r + guest_va);
+        if constexpr (sizeof(T) == 1) return *p;
+        else if constexpr (sizeof(T) == 2) return (T)READ_WORD_BE_A(p);
+        else if constexpr (sizeof(T) == 4) return (T)READ_DWORD_BE_A(p);
+        else return (T)READ_QWORD_BE_A(p);
+    }
+#endif
+    return mmu_read_vmem_slow<T>(opcode, guest_va);
+}
+
+template <class T>
+inline void mmu_write_vmem(uint32_t opcode, uint32_t guest_va, T value) {
+#if !SUPPORTS_PPC_LITTLE_ENDIAN_MODE && !SUPPORTS_MEMORY_CTRL_ENDIAN_MODE
+    const TLBEntry *e = &pCurDTLB1[(guest_va >> PPC_PAGE_SIZE_BITS) & (PPC_TLB1_SIZE - 1)];
+    constexpr uint16_t ok = TLBFlags::PAGE_WRITABLE | TLBFlags::PTE_SET_C;
+    if (MMU_FAST_HIT(e, guest_va, T) && (e->flags & ok) == ok) [[likely]] {
+        uint8_t *p = (uint8_t *)(e->host_va_offs_w + guest_va);
+        if constexpr (sizeof(T) == 1) *p = (uint8_t)value;
+        else if constexpr (sizeof(T) == 2) WRITE_WORD_BE_A(p, (uint16_t)value);
+        else if constexpr (sizeof(T) == 4) WRITE_DWORD_BE_A(p, (uint32_t)value);
+        else WRITE_QWORD_BE_A(p, (uint64_t)value);
+        return;
+    }
+#endif
+    mmu_write_vmem_slow<T>(opcode, guest_va, value);
+}
 
 #endif    // PPCMMU_H
