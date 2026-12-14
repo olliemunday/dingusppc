@@ -7,4 +7,4 @@
 	branch = next
 [submodule "thirdparty/risu"]
 	path = thirdparty/risu
-	url = https://github.com/joevt/risu.git
+	url = https://github.com/olliemunday/risu.git
